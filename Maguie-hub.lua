@@ -9,7 +9,8 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. LOCK         -> camara y personaje fijos en el jugador que esta enfrente + boton flotante
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5 a 9           -> vacias, listas para nuevas mecanicas
+     5. AUTO BLOCK   -> bloqueo automatico por deteccion de animaciones + rango 0-100
+     6 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
 
@@ -55,11 +56,12 @@ local S_ESP = "ESP"
 local S_OBSERVAR = "OBSERVAR"
 local S_LOCK = "LOCK"
 local S_RENDIMIENTO = "RENDIMIENTO"
+local S_AUTOBLOCK = "AUTO BLOCK"
 local S_INFO = "INFO"
 
 local SECCIONES = {
-    S_ESP, S_OBSERVAR, S_LOCK, S_RENDIMIENTO,
-    "SECCION 5", "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
+    S_ESP, S_OBSERVAR, S_LOCK, S_RENDIMIENTO, S_AUTOBLOCK,
+    "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
     S_INFO,
 }
 
@@ -953,7 +955,9 @@ local LOCK_OFF = Color3.fromRGB(105, 105, 105)
 local LOCK_TRANSPARENCIA = 0.15
 local LOCK_DISTANCIA = 10  -- distancia de la camara detras de mi personaje
 local LOCK_ALTURA = 0.5    -- altura de la camara sobre mi personaje
-local LOCK_LATERAL = -3.0  -- camara al lado del personaje (positivo = derecha, negativo = izquierda)
+local LOCK_LATERAL = -3.0  -- posicion de MI personaje respecto al centro (negativo = izquierda, positivo = derecha)
+local lockLadoMeta = 1     -- 1 = normal, -1 = lado cambiado (switch "Cambiar lado")
+local lockLadoActual = 1   -- valor animado para que el cambio de lado sea suave
 local MIRA_COLOR = Color3.fromRGB(255, 70, 70)
 local LOCK_TRANSPARENCIA_ON = 0.7 -- al presionarlo solo se vuelve mas transparente
 
@@ -1288,7 +1292,9 @@ RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.V
     -- Camara detras de MI personaje y corrida hacia un lado (sobre el hombro),
     -- mirando al objetivo: el personaje no tapa el centro de la pantalla
     local derecha = plano:Cross(Vector3.yAxis)
-    local deseada = pivot - plano * LOCK_DISTANCIA + derecha * LOCK_LATERAL + Vector3.new(0, LOCK_ALTURA, 0)
+    lockLadoActual = lockLadoActual + (lockLadoMeta - lockLadoActual) * (1 - math.exp(-8 * dt))
+    local desplazamiento = -LOCK_LATERAL * lockLadoActual
+    local deseada = pivot - plano * LOCK_DISTANCIA + derecha * desplazamiento + Vector3.new(0, LOCK_ALTURA, 0)
 
     -- Si hay una pared en medio, la camara se acerca en vez de atravesarla o atascarse
     lockRayParams.FilterDescendantsInstances = { myCharacter, objetivoChar }
@@ -1505,6 +1511,212 @@ local function restaurarRendimiento()
 end
 
 --============================================================
+-- AUTO BLOCK: bloquea solo cuando un jugador cercano lanza un ataque
+--============================================================
+
+local okVIM, VirtualInputManager = pcall(function()
+    return game:GetService("VirtualInputManager")
+end)
+if not okVIM then VirtualInputManager = nil end
+
+local AUTOBLOCK_TECLA = Enum.KeyCode.F   -- tecla de bloqueo del juego
+local AUTOBLOCK_DURACION = 0.45          -- segundos que se mantiene el bloqueo
+local AUTOBLOCK_ESPERA = 0.15            -- pausa entre un bloqueo y el siguiente
+
+local autoBlockActivo = false
+local autoBlockRango = 25                -- 0 a 100 (studs), se cambia con la barrita
+local autoBlockBloqueando = false
+local autoBlockAvisado = false
+local autoBlockVistos = setmetatable({}, { __mode = "k" })
+local autoBlockAcumulado = 0
+
+-- Las animaciones de ataque usan prioridad "Action"; caminar, correr, idle y
+-- saltar usan prioridades mas bajas, asi que se ignoran.
+local PRIORIDADES_ATAQUE = {
+    [Enum.AnimationPriority.Action] = true,
+    [Enum.AnimationPriority.Action2] = true,
+    [Enum.AnimationPriority.Action3] = true,
+    [Enum.AnimationPriority.Action4] = true,
+}
+
+local function enviarTecla(abajo)
+    if not VirtualInputManager then return false end
+    local ok, err = pcall(function()
+        VirtualInputManager:SendKeyEvent(abajo, AUTOBLOCK_TECLA, false, game)
+    end)
+    if not ok and not autoBlockAvisado then
+        autoBlockAvisado = true
+        warn("[Maguie Hud] Auto block: no se pudo simular la tecla (" .. tostring(err) .. ")")
+    end
+    return ok
+end
+
+local function autoBloquear()
+    if autoBlockBloqueando then return end
+    autoBlockBloqueando = true
+    enviarTecla(true)
+    task.delay(AUTOBLOCK_DURACION, function()
+        enviarTecla(false)
+        task.wait(AUTOBLOCK_ESPERA)
+        autoBlockBloqueando = false
+    end)
+end
+
+-- Revisa 20 veces por segundo las animaciones de los jugadores dentro del rango
+connect(RunService.Heartbeat, function(dt)
+    if destroyed or not autoBlockActivo then return end
+
+    autoBlockAcumulado += dt
+    if autoBlockAcumulado < 0.05 then return end
+    autoBlockAcumulado = 0
+
+    local myCharacter = Player.Character
+    local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return end
+
+    for _, other in ipairs(Players:GetPlayers()) do
+        local character = other ~= Player and other.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+
+        if root then
+            local offset = myRoot.Position - root.Position
+            local distancia = offset.Magnitude
+
+            if distancia <= autoBlockRango then
+                local humanoid = character:FindFirstChildOfClass("Humanoid")
+                local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+
+                if animator and humanoid.Health > 0 then
+                    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                        if PRIORIDADES_ATAQUE[track.Priority] then
+                            local anterior = autoBlockVistos[track]
+                            local posicion = track.TimePosition
+                            autoBlockVistos[track] = posicion
+
+                            -- Solo cuando la animacion ACABA de empezar
+                            local nueva = (anterior == nil or posicion < anterior) and posicion < 0.35
+                            if nueva then
+                                -- y el atacante esta mirando hacia mi
+                                local mirandoMe = distancia < 0.1
+                                    or root.CFrame.LookVector:Dot(offset.Unit) > 0.2
+                                if mirandoMe then autoBloquear() end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+local function limpiarAutoBlock()
+    autoBlockActivo = false
+    if autoBlockBloqueando then enviarTecla(false) end
+end
+
+-- Barrita (slider) arrastrable
+local function slider(parent, titulo, minimo, maximo, inicial, callback)
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, -5, 0, 66)
+    card.BackgroundColor3 = ROW
+    ordenar(parent, card)
+    card.Parent = parent
+    corner(card, 8)
+
+    local t = label(card, titulo, UDim2.new(1, -90, 0, 22), UDim2.fromOffset(12, 6), WHITE)
+    t.TextSize = 11
+
+    local valorLabel = label(card, tostring(inicial), UDim2.fromOffset(60, 22), UDim2.new(1, -72, 0, 6), ACCENT)
+    valorLabel.Font = Enum.Font.GothamBold
+    valorLabel.TextSize = 13
+    valorLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+    -- Zona de toque amplia (30 px) para que sea facil de usar con el dedo
+    local zona = Instance.new("TextButton")
+    zona.Position = UDim2.fromOffset(12, 30)
+    zona.Size = UDim2.new(1, -24, 0, 30)
+    zona.BackgroundTransparency = 1
+    zona.Text = ""
+    zona.AutoButtonColor = false
+    zona.Parent = card
+
+    local pista = Instance.new("Frame")
+    pista.AnchorPoint = Vector2.new(0, 0.5)
+    pista.Position = UDim2.new(0, 0, 0.5, 0)
+    pista.Size = UDim2.new(1, 0, 0, 8)
+    pista.BackgroundColor3 = BTN
+    pista.BorderSizePixel = 0
+    pista.Parent = zona
+    corner(pista, 4)
+
+    local relleno = Instance.new("Frame")
+    relleno.Size = UDim2.new(0, 0, 1, 0)
+    relleno.BackgroundColor3 = ACCENT
+    relleno.BorderSizePixel = 0
+    relleno.Parent = pista
+    corner(relleno, 4)
+
+    local perilla = Instance.new("Frame")
+    perilla.AnchorPoint = Vector2.new(0.5, 0.5)
+    perilla.Size = UDim2.fromOffset(20, 20)
+    perilla.BackgroundColor3 = WHITE
+    perilla.BorderSizePixel = 0
+    perilla.ZIndex = 2
+    perilla.Parent = pista
+    corner(perilla, 10)
+
+    local valor = inicial
+
+    local function pintar(v)
+        local ratio = (v - minimo) / (maximo - minimo)
+        relleno.Size = UDim2.new(ratio, 0, 1, 0)
+        perilla.Position = UDim2.new(ratio, 0, 0.5, 0)
+        valorLabel.Text = tostring(v)
+    end
+
+    local function desdeX(x)
+        local ancho = math.max(pista.AbsoluteSize.X, 1)
+        local ratio = math.clamp((x - pista.AbsolutePosition.X) / ancho, 0, 1)
+        local v = math.floor(minimo + ratio * (maximo - minimo) + 0.5)
+        if v ~= valor then
+            valor = v
+            pintar(v)
+            callback(v)
+        end
+    end
+
+    local arrastrando = false
+
+    zona.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            arrastrando = true
+            -- Mientras se arrastra la barrita, la pagina no se desplaza
+            if parent:IsA("ScrollingFrame") then parent.ScrollingEnabled = false end
+            desdeX(input.Position.X)
+        end
+    end)
+
+    connect(UserInputService.InputChanged, function(input)
+        if arrastrando and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            desdeX(input.Position.X)
+        end
+    end)
+
+    connect(UserInputService.InputEnded, function(input)
+        if arrastrando and (input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            arrastrando = false
+            if parent:IsA("ScrollingFrame") then parent.ScrollingEnabled = true end
+        end
+    end)
+
+    pintar(valor)
+    return card
+end
+
+--============================================================
 -- CONSTRUCTOR DE SECCIONES
 -- Si algo falla dentro de una seccion, se muestra el error en
 -- esa pagina (y en la consola) en vez de dejarla en blanco.
@@ -1652,10 +1864,26 @@ construir(S_RENDIMIENTO, function(p)
 end)
 
 --============================================================
--- SECCIONES 5 A 9: vacias, listas para nuevas mecanicas
+-- SECCION 5: AUTO BLOCK
 --============================================================
 
-for i = 5, 9 do
+construir(S_AUTOBLOCK, function(p)
+    section(p, "AUTO BLOCK")
+
+    toggle(p, "Auto block", false, function(value)
+        autoBlockActivo = value
+    end)
+
+    slider(p, "Rango", 0, 100, autoBlockRango, function(valor)
+        autoBlockRango = valor
+    end)
+end)
+
+--============================================================
+-- SECCIONES 6 A 9: vacias, listas para nuevas mecanicas
+--============================================================
+
+for i = 6, 9 do
     construir("SECCION " .. i, function(p)
         section(p, "SECCION " .. i)
     end)
@@ -1676,6 +1904,10 @@ construir(S_LOCK, function(p)
 
     toggle(p, "Mover botón", true, function(value)
         posicionBloqueada = not value
+    end)
+
+    toggle(p, "Cambiar lado", false, function(value)
+        lockLadoMeta = value and -1 or 1
     end)
 end)
 
@@ -1815,6 +2047,7 @@ destroyHub = function()
     pcall(function() RunService:UnbindFromRenderStep("MaguieHud_PlayerLock") end)
     pcall(restaurarRendimiento)
     pcall(soltarPersonaje)
+    pcall(limpiarAutoBlock)
 
     for _, connection in ipairs(connections) do
         pcall(function() connection:Disconnect() end)
