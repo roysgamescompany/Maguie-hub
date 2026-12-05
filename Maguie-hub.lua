@@ -1,0 +1,1846 @@
+--[[
+    Maguie Hud
+    Creditos: Roysgames company
+    Panel negro 600x300, bordes redondeados, 10 secciones y burbuja arrastrable
+    Luau / Roblox - LocalScript
+
+    SECCIONES (lo relacionado va junto en una sola seccion):
+     1. ESP          -> un solo switch: amigos y enemigos, nombres, alcance, colores
+     2. OBSERVAR     -> modo espectador + panel flotante
+     3. LOCK         -> camara y personaje fijos en el cuerpo del jugador mas cercano + boton flotante
+     4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
+     5 a 9           -> vacias, listas para nuevas mecanicas
+    10. INFO         -> nombre y creditos
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+
+local Player = Players.LocalPlayer
+local PlayerGui = Player:WaitForChild("PlayerGui")
+
+-- Limpiar version anterior
+if _G.MaguieHud_Destroy then pcall(_G.MaguieHud_Destroy) end
+local old = PlayerGui:FindFirstChild("MaguieHud")
+if old then old:Destroy() end
+
+--============================================================
+-- CONFIG
+--============================================================
+
+local Config = {
+    ESP = false,
+    Names = true,
+    MaxDistance = 3000,
+    AllyColor = Color3.fromRGB(170, 105, 255),
+    EnemyColor = Color3.fromRGB(235, 65, 75),
+    Transparency = 0.20,
+    UITransparency = 0,
+}
+
+local ACCENT = Color3.fromRGB(170, 105, 255)
+local PANEL_BG = Color3.fromRGB(0, 0, 0)
+local BAR = Color3.fromRGB(18, 18, 18)
+local BTN = Color3.fromRGB(28, 28, 28)
+local ROW = Color3.fromRGB(37, 29, 49)
+local SELECTED = Color3.fromRGB(77, 48, 112)
+local WHITE = Color3.fromRGB(248, 245, 255)
+local GRAY = Color3.fromRGB(174, 165, 190)
+
+-- Nombres de las secciones (si cambias uno, cambialo SOLO aqui)
+local S_ESP = "ESP"
+local S_OBSERVAR = "OBSERVAR"
+local S_LOCK = "LOCK"
+local S_RENDIMIENTO = "RENDIMIENTO"
+local S_INFO = "INFO"
+
+local SECCIONES = {
+    S_ESP, S_OBSERVAR, S_LOCK, S_RENDIMIENTO,
+    "SECCION 5", "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
+    S_INFO,
+}
+
+local tracked = {}
+local destroyed = false
+local connections = {}
+local destroyHub
+
+local function connect(signal, callback)
+    local c = signal:Connect(callback)
+    table.insert(connections, c)
+    return c
+end
+
+--============================================================
+-- HELPERS
+--============================================================
+
+local function getRoot(model)
+    if not model then return nil end
+    return model:FindFirstChild("HumanoidRootPart")
+        or model.PrimaryPart
+        or model:FindFirstChild("Head")
+        or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function isAlive(model)
+    local hum = model and model:FindFirstChildOfClass("Humanoid")
+    return hum and hum.Health > 0
+end
+
+local function getHeight(model)
+    local _, size = model:GetBoundingBox()
+    return size.Y + 1.5
+end
+
+local function corner(obj, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius)
+    c.Parent = obj
+end
+
+local function outline(obj, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color
+    s.Thickness = thickness or 1
+    s.Transparency = 0.25
+    s.Parent = obj
+end
+
+local function label(parent, text, size, position, color)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Size = size
+    l.Position = position
+    l.Text = text
+    l.TextColor3 = color or WHITE
+    l.Font = Enum.Font.Gotham
+    l.TextSize = 12
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+-- Arrastrar (devuelve un estado para saber si hubo arrastre o fue un toque)
+local function hacerArrastrable(handle, objetivo, estaBloqueado, opciones)
+    opciones = opciones or {}
+    local umbral = opciones.umbral or 5      -- pixeles antes de contar como arrastre
+    local suave = opciones.suave or false    -- movimiento con inercia
+    local estado = { movido = false }
+    local arrastrando, inicio, posInicial
+    local metaX, metaY
+
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            estado.movido = false
+            if estaBloqueado and estaBloqueado() then return end
+            arrastrando = true
+            inicio = input.Position
+            posInicial = objetivo.Position
+            metaX, metaY = posInicial.X.Offset, posInicial.Y.Offset
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    arrastrando = false
+                end
+            end)
+        end
+    end)
+
+    connect(UserInputService.InputChanged, function(input)
+        if arrastrando and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - inicio
+            if not estado.movido then
+                -- Un toque con el dedo temblando NO cuenta como arrastre
+                if d.Magnitude < umbral then return end
+                estado.movido = true
+            end
+            metaX = posInicial.X.Offset + d.X
+            metaY = posInicial.Y.Offset + d.Y
+            if not suave then
+                objetivo.Position = UDim2.new(posInicial.X.Scale, metaX, posInicial.Y.Scale, metaY)
+            end
+        end
+    end)
+
+    if suave then
+        connect(RunService.RenderStepped, function(dt)
+            if not metaX then return end
+            local actual = objetivo.Position
+            local dx = metaX - actual.X.Offset
+            local dy = metaY - actual.Y.Offset
+            if math.abs(dx) < 0.3 and math.abs(dy) < 0.3 then return end
+            local alpha = 1 - math.exp(-24 * dt)
+            objetivo.Position = UDim2.new(
+                actual.X.Scale, actual.X.Offset + dx * alpha,
+                actual.Y.Scale, actual.Y.Offset + dy * alpha)
+        end)
+    end
+
+    return estado
+end
+
+--============================================================
+-- GUI PRINCIPAL (600x300)
+--============================================================
+
+local Gui = Instance.new("ScreenGui")
+Gui.Name = "MaguieHud"
+Gui.ResetOnSpawn = false
+Gui.IgnoreGuiInset = true
+Gui.DisplayOrder = 999
+Gui.Parent = PlayerGui
+
+local Panel = Instance.new("Frame")
+Panel.Name = "Panel"
+Panel.Size = UDim2.fromOffset(600, 300)
+Panel.AnchorPoint = Vector2.new(0.5, 0.5)
+Panel.Position = UDim2.fromScale(0.5, 0.5)
+Panel.BackgroundColor3 = PANEL_BG
+Panel.BackgroundTransparency = Config.UITransparency
+Panel.BorderSizePixel = 0
+Panel.Active = true
+Panel.Parent = Gui
+corner(Panel, 16)
+outline(Panel, ACCENT, 1.5)
+
+-- Escala del panel (se anima al abrir / cerrar)
+local escala = Instance.new("UIScale")
+escala.Scale = 1
+escala.Parent = Panel
+
+-- Barra superior
+local Barra = Instance.new("Frame")
+Barra.Size = UDim2.new(1, 0, 0, 40)
+Barra.BackgroundColor3 = BAR
+Barra.BorderSizePixel = 0
+Barra.Parent = Panel
+corner(Barra, 16)
+
+local Titulo = label(Barra, "Maguie Hud", UDim2.new(0.5, 0, 1, 0), UDim2.fromOffset(16, 0), WHITE)
+Titulo.Font = Enum.Font.GothamBold
+Titulo.TextSize = 18
+
+local Cerrar = Instance.new("TextButton")
+Cerrar.Size = UDim2.fromOffset(28, 28)
+Cerrar.Position = UDim2.new(1, -36, 0, 6)
+Cerrar.BackgroundColor3 = Color3.fromRGB(160, 40, 40)
+Cerrar.Text = "X"
+Cerrar.TextColor3 = WHITE
+Cerrar.Font = Enum.Font.GothamBold
+Cerrar.TextSize = 14
+Cerrar.Parent = Barra
+corner(Cerrar, 8)
+
+local Minimizar = Instance.new("TextButton")
+Minimizar.Size = UDim2.fromOffset(28, 28)
+Minimizar.Position = UDim2.new(1, -70, 0, 6)
+Minimizar.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+Minimizar.Text = "-"
+Minimizar.TextColor3 = WHITE
+Minimizar.Font = Enum.Font.GothamBold
+Minimizar.TextSize = 18
+Minimizar.Parent = Barra
+corner(Minimizar, 8)
+
+-- Creditos
+local Creditos = label(Panel, "Creditos: Roysgames company", UDim2.new(1, -32, 0, 24),
+    UDim2.new(0, 16, 1, -30), ACCENT)
+Creditos.Font = Enum.Font.GothamBold
+Creditos.TextSize = 12
+Creditos.TextXAlignment = Enum.TextXAlignment.Center
+
+-- Menu lateral
+local Menu = Instance.new("ScrollingFrame")
+Menu.Position = UDim2.fromOffset(10, 50)
+Menu.Size = UDim2.fromOffset(150, 214)
+Menu.BackgroundTransparency = 1
+Menu.BorderSizePixel = 0
+Menu.ScrollBarThickness = 3
+Menu.ScrollBarImageColor3 = ACCENT
+Menu.CanvasSize = UDim2.new(0, 0, 0, 0)
+Menu.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Menu.Parent = Panel
+
+local menuLayout = Instance.new("UIListLayout")
+menuLayout.Padding = UDim.new(0, 5)
+menuLayout.SortOrder = Enum.SortOrder.LayoutOrder
+menuLayout.Parent = Menu
+
+-- Contenido
+local Contenido = Instance.new("Frame")
+Contenido.Position = UDim2.fromOffset(170, 50)
+Contenido.Size = UDim2.fromOffset(420, 214)
+Contenido.BackgroundColor3 = BAR
+Contenido.BorderSizePixel = 0
+Contenido.Parent = Panel
+corner(Contenido, 12)
+Contenido.ClipsDescendants = true
+
+-- Cortina: se desvanece al cambiar de seccion (efecto fade-in)
+local cortina = Instance.new("Frame")
+cortina.Name = "Cortina"
+cortina.Size = UDim2.fromScale(1, 1)
+cortina.BackgroundColor3 = BAR
+cortina.BackgroundTransparency = 1
+cortina.BorderSizePixel = 0
+cortina.ZIndex = 50
+cortina.Active = false
+cortina.Parent = Contenido
+corner(cortina, 12)
+
+local Paginas = {}
+local Botones = {}
+
+local seccionActual = nil
+
+local function estilizarBoton(nombre, sel, animar)
+    local b = Botones[nombre]
+    local fondo = sel and SELECTED or BTN
+    local textoColor = sel and ACCENT or GRAY
+    if animar then
+        TweenService:Create(b, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = fondo,
+            TextColor3 = textoColor,
+        }):Play()
+    else
+        b.BackgroundColor3 = fondo
+        b.TextColor3 = textoColor
+    end
+end
+
+local function mostrar(nombre, animar)
+    if nombre == seccionActual then return end
+    seccionActual = nombre
+
+    for n, pagina in pairs(Paginas) do
+        local sel = (n == nombre)
+        pagina.Visible = sel
+        estilizarBoton(n, sel, animar)
+    end
+
+    if animar and Paginas[nombre] then
+        -- La pagina entra deslizandose desde la derecha mientras la cortina se desvanece
+        local pagina = Paginas[nombre]
+        pagina.Position = UDim2.fromOffset(7 + 24, 7)
+        cortina.BackgroundTransparency = 0
+        TweenService:Create(pagina, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Position = UDim2.fromOffset(7, 7),
+        }):Play()
+        TweenService:Create(cortina, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundTransparency = 1,
+        }):Play()
+    end
+end
+
+for i, nombre in ipairs(SECCIONES) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -6, 0, 28)
+    b.BackgroundColor3 = BTN
+    b.Text = nombre
+    b.TextColor3 = GRAY
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.LayoutOrder = i
+    b.Parent = Menu
+    corner(b, 8)
+    Botones[nombre] = b
+
+    local page = Instance.new("ScrollingFrame")
+    page.Name = nombre .. "_Page"
+    page.Size = UDim2.new(1, -14, 1, -14)
+    page.Position = UDim2.fromOffset(7, 7)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.ScrollBarImageColor3 = ACCENT
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Parent = Contenido
+    Paginas[nombre] = page
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 7)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = page
+
+    b.Activated:Connect(function() mostrar(nombre, true) end)
+end
+
+-- Arrastrar panel desde la barra
+hacerArrastrable(Barra, Panel)
+
+--============================================================
+-- BURBUJA (minimizar / maximizar)
+--============================================================
+
+local Burbuja = Instance.new("TextButton")
+Burbuja.Name = "Burbuja"
+Burbuja.Size = UDim2.fromOffset(56, 56)
+Burbuja.Position = UDim2.fromOffset(20, 120)
+Burbuja.BackgroundColor3 = PANEL_BG
+Burbuja.Text = "M"
+Burbuja.TextColor3 = ACCENT
+Burbuja.Font = Enum.Font.GothamBlack
+Burbuja.TextSize = 24
+Burbuja.AutoButtonColor = false
+Burbuja.ZIndex = 10
+Burbuja.Parent = Gui
+corner(Burbuja, 28)
+outline(Burbuja, ACCENT, 2)
+
+local estadoBurbuja = hacerArrastrable(Burbuja, Burbuja)
+
+local panelAbierto = true
+local panelTween
+
+local function alternarPanel(abrir)
+    panelAbierto = abrir
+    if panelTween then panelTween:Cancel() end
+
+    if abrir then
+        if not Panel.Visible then
+            escala.Scale = 0.05
+            Panel.Visible = true
+        end
+        panelTween = TweenService:Create(escala,
+            TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 })
+    else
+        panelTween = TweenService:Create(escala,
+            TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.05 })
+        local tw = panelTween
+        tw.Completed:Connect(function(estado)
+            if estado == Enum.PlaybackState.Completed and not panelAbierto then
+                Panel.Visible = false
+            end
+        end)
+    end
+
+    panelTween:Play()
+end
+
+Burbuja.Activated:Connect(function()
+    if estadoBurbuja.movido then return end
+    alternarPanel(not panelAbierto)
+end)
+
+Minimizar.Activated:Connect(function()
+    alternarPanel(false)
+end)
+
+Cerrar.Activated:Connect(function()
+    alternarPanel(false)
+    task.delay(0.25, function()
+        if destroyHub then destroyHub() end
+    end)
+end)
+
+--============================================================
+-- ESP ENGINE (amigos y enemigos con un solo switch)
+--============================================================
+
+local function removeESP(model)
+    local data = tracked[model]
+    if not data then return end
+    if data.Highlight then data.Highlight:Destroy() end
+    if data.Billboard then data.Billboard:Destroy() end
+    tracked[model] = nil
+end
+
+local function colorFor(kind)
+    return kind == "ALLY" and Config.AllyColor or Config.EnemyColor
+end
+
+-- Amigos de Roblox (se consulta una vez por jugador y se guarda el resultado)
+local friendCache = {}
+
+local function isFriend(plr)
+    local cached = friendCache[plr.UserId]
+    if cached ~= nil then return cached end
+    friendCache[plr.UserId] = false
+    task.spawn(function()
+        local ok, res = pcall(function()
+            return Player:IsFriendsWith(plr.UserId)
+        end)
+        if ok then friendCache[plr.UserId] = res and true or false end
+    end)
+    return false
+end
+
+-- ALLY = mismo equipo o amigo de Roblox | ENEMY = todos los demas
+local function getPlayerKind(plr)
+    if plr == Player then return nil end
+    if Player.Team ~= nil and plr.Team == Player.Team then return "ALLY" end
+    if isFriend(plr) then return "ALLY" end
+    return "ENEMY"
+end
+
+local function createESP(model, kind)
+    if destroyed or not model or not model.Parent then return end
+    if tracked[model] then return end
+
+    local root = getRoot(model)
+    if not root then return end
+
+    local color = colorFor(kind)
+
+    local success, data = pcall(function()
+        local highlight = Instance.new("Highlight")
+        highlight.Name = "MaguieHud_PlayerHighlight"
+        highlight.Adornee = model
+        highlight.FillColor = color
+        highlight.OutlineColor = color
+        highlight.FillTransparency = Config.Transparency
+        highlight.OutlineTransparency = 0
+        highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        highlight.Parent = Gui
+
+        local billboard = Instance.new("BillboardGui")
+        billboard.Name = "MaguieHud_PlayerName"
+        billboard.Size = UDim2.fromOffset(180, 25)
+        billboard.StudsOffsetWorldSpace = Vector3.new(0, getHeight(model), 0)
+        billboard.AlwaysOnTop = true
+        billboard.MaxDistance = Config.MaxDistance
+        billboard.Adornee = root
+        billboard.Parent = Gui
+
+        local text = Instance.new("TextLabel")
+        text.Size = UDim2.fromScale(1, 1)
+        text.BackgroundTransparency = 1
+        text.TextColor3 = color
+        text.TextStrokeTransparency = 0.2
+        text.Font = Enum.Font.GothamBold
+        text.TextSize = 12
+        text.Parent = billboard
+
+        return {
+            Highlight = highlight,
+            Billboard = billboard,
+            Label = text,
+            Root = root,
+            Kind = kind,
+            Model = model,
+        }
+    end)
+
+    if success and data then
+        tracked[model] = data
+    end
+end
+
+-- Revisa a todos los jugadores: crea el ESP de los que falten
+local function scanPlayers()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local kind = getPlayerKind(plr)
+        if kind and plr.Character and isAlive(plr.Character) then
+            createESP(plr.Character, kind)
+        end
+    end
+end
+
+local function clearAll()
+    for model in pairs(tracked) do
+        removeESP(model)
+    end
+end
+
+local function updateColors()
+    for _, data in pairs(tracked) do
+        local color = colorFor(data.Kind)
+        data.Highlight.FillColor = color
+        data.Highlight.OutlineColor = color
+        data.Label.TextColor3 = color
+    end
+end
+
+--============================================================
+-- CONTROLES (section / toggle / action / paleta)
+--============================================================
+
+-- Cada elemento de una pagina recibe su orden de creacion (arriba -> abajo)
+local ordenes = setmetatable({}, { __mode = "k" })
+local function ordenar(parent, obj)
+    ordenes[parent] = (ordenes[parent] or 0) + 1
+    obj.LayoutOrder = ordenes[parent]
+    return obj
+end
+
+local function texto(parent, text, color, font, size)
+    local l = label(parent, text, UDim2.new(1, -5, 0, 22), UDim2.new(), color or WHITE)
+    if font then l.Font = font end
+    if size then l.TextSize = size end
+    ordenar(parent, l)
+    return l
+end
+
+local function section(parent, title)
+    local l = label(parent, title, UDim2.new(1, -5, 0, 25), UDim2.new(), ACCENT)
+    ordenar(parent, l)
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 12
+    return l
+end
+
+-- Devuelve el boton y una funcion set(valor) que actualiza el switch y ejecuta el callback
+local function toggle(parent, title, initial, callback)
+    local state = initial
+
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.new(1, -5, 0, 40)
+    ordenar(parent, button)
+    button.BackgroundColor3 = ROW
+    button.Text = ""
+    button.Parent = parent
+    corner(button, 7)
+
+    local txt = label(button, title, UDim2.new(1, -75, 1, 0), UDim2.fromOffset(12, 0), WHITE)
+    txt.TextSize = 11
+
+    local indicator = Instance.new("Frame")
+    indicator.Size = UDim2.fromOffset(40, 21)
+    indicator.Position = UDim2.new(1, -50, 0.5, -10)
+    indicator.BackgroundColor3 = Color3.fromRGB(65, 65, 70)
+    indicator.Parent = button
+    corner(indicator, 20)
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromOffset(15, 15)
+    dot.Position = UDim2.fromOffset(3, 3)
+    dot.BackgroundColor3 = WHITE
+    dot.Parent = indicator
+    corner(dot, 20)
+
+    local function update()
+        indicator.BackgroundColor3 = state and ACCENT or Color3.fromRGB(65, 65, 70)
+        dot.Position = state and UDim2.new(1, -18, 0, 3) or UDim2.fromOffset(3, 3)
+    end
+
+    local function set(value)
+        state = value
+        update()
+        callback(state)
+    end
+
+    button.Activated:Connect(function() set(not state) end)
+    update()
+    return button, set
+end
+
+local function action(parent, title, color, callback)
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.new(1, -5, 0, 37)
+    ordenar(parent, button)
+    button.BackgroundColor3 = color
+    button.Text = title
+    button.TextColor3 = WHITE
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 11
+    button.Parent = parent
+    corner(button, 7)
+    button.Activated:Connect(callback)
+    return button
+end
+
+-- Paleta fija de colores (20 = 2 filas de 10). Se toca un color y listo.
+local colorPalette = {
+    Color3.fromRGB(235, 65, 75),   -- rojo
+    Color3.fromRGB(255, 112, 95),  -- coral
+    Color3.fromRGB(245, 145, 55),  -- naranja
+    Color3.fromRGB(255, 185, 40),  -- oro
+    Color3.fromRGB(245, 210, 65),  -- amarillo
+    Color3.fromRGB(175, 220, 65),  -- lima
+    Color3.fromRGB(55, 190, 105),  -- verde
+    Color3.fromRGB(95, 220, 175),  -- menta
+    Color3.fromRGB(45, 195, 190),  -- turquesa
+    Color3.fromRGB(65, 195, 225),  -- cian
+    Color3.fromRGB(100, 170, 245), -- celeste
+    Color3.fromRGB(65, 115, 235),  -- azul
+    Color3.fromRGB(85, 80, 195),   -- indigo
+    Color3.fromRGB(135, 85, 225),  -- violeta
+    Color3.fromRGB(170, 105, 255), -- morado
+    Color3.fromRGB(195, 160, 245), -- lavanda
+    Color3.fromRGB(220, 50, 200),  -- magenta
+    Color3.fromRGB(240, 115, 185), -- rosa
+    Color3.fromRGB(245, 245, 250), -- blanco
+    Color3.fromRGB(135, 135, 150), -- gris
+}
+
+local function esClaro(c)
+    return (c.R * 0.299 + c.G * 0.587 + c.B * 0.114) > 0.6
+end
+
+local function paleta(parent, title, currentColor, callback)
+    local columnas, celda, sep = 10, 32, 5
+    local filas = math.ceil(#colorPalette / columnas)
+
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, -5, 0, 34 + filas * (celda + sep) + 4)
+    card.BackgroundColor3 = ROW
+    ordenar(parent, card)
+    card.Parent = parent
+    corner(card, 8)
+
+    local t = label(card, title, UDim2.new(1, -24, 0, 26), UDim2.fromOffset(12, 4), WHITE)
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = 11
+
+    local grid = Instance.new("Frame")
+    grid.BackgroundTransparency = 1
+    grid.Position = UDim2.fromOffset(12, 34)
+    grid.Size = UDim2.new(1, -24, 0, filas * (celda + sep))
+    grid.Parent = card
+
+    local gl = Instance.new("UIGridLayout")
+    gl.CellSize = UDim2.fromOffset(celda, celda)
+    gl.CellPadding = UDim2.fromOffset(sep, sep)
+    gl.SortOrder = Enum.SortOrder.LayoutOrder
+    gl.Parent = grid
+
+    local swatches = {}
+
+    local function marcar(color)
+        for _, sw in ipairs(swatches) do
+            local sel = (sw.color == color)
+            sw.button.Text = sel and "✓" or ""
+        end
+    end
+
+    for index, color in ipairs(colorPalette) do
+        local b = Instance.new("TextButton")
+        b.LayoutOrder = index
+        b.BackgroundColor3 = color
+        b.Text = ""
+        b.TextColor3 = esClaro(color) and Color3.fromRGB(20, 20, 25) or WHITE
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 16
+        b.AutoButtonColor = true
+        b.Parent = grid
+        corner(b, 8)
+        table.insert(swatches, { button = b, color = color })
+
+        b.Activated:Connect(function()
+            callback(color)
+            marcar(color)
+            updateColors()
+        end)
+    end
+
+    marcar(currentColor)
+end
+
+--============================================================
+-- OBSERVAR: maquinaria del spectate (switch + panel flotante compacto)
+--============================================================
+
+local specTargets = {}
+local specIndex = 1
+local specEnabled = false
+
+local SpectatePanel = Instance.new("Frame")
+SpectatePanel.Name = "SpectatePanel"
+SpectatePanel.Size = UDim2.fromOffset(220, 132)
+SpectatePanel.Position = UDim2.new(1, -232, 0.5, -66)
+SpectatePanel.BackgroundColor3 = PANEL_BG
+SpectatePanel.BackgroundTransparency = 0.08
+SpectatePanel.BorderSizePixel = 0
+SpectatePanel.Visible = false
+SpectatePanel.Active = true
+SpectatePanel.Parent = Gui
+corner(SpectatePanel, 10)
+outline(SpectatePanel, ACCENT, 1.5)
+
+local specHeader = label(SpectatePanel, "SPECTATE", UDim2.new(1, -18, 0, 23), UDim2.fromOffset(10, 5), ACCENT)
+specHeader.Font = Enum.Font.GothamBold
+specHeader.TextSize = 12
+
+local specName = label(SpectatePanel, "Jugador: ninguno", UDim2.new(1, -18, 0, 22), UDim2.fromOffset(10, 31), WHITE)
+specName.TextTruncate = Enum.TextTruncate.AtEnd
+local specKills = label(SpectatePanel, "Kills: --", UDim2.new(1, -18, 0, 19), UDim2.fromOffset(10, 54), ACCENT)
+local specHealth = label(SpectatePanel, "Vida: --", UDim2.new(1, -18, 0, 19), UDim2.fromOffset(10, 73), WHITE)
+
+local randomButton = Instance.new("TextButton")
+randomButton.Size = UDim2.new(1, -20, 0, 29)
+randomButton.Position = UDim2.fromOffset(10, 97)
+randomButton.BackgroundColor3 = ACCENT
+randomButton.Text = "RANDOM"
+randomButton.TextColor3 = PANEL_BG
+randomButton.Font = Enum.Font.GothamBold
+randomButton.TextSize = 11
+randomButton.Parent = SpectatePanel
+corner(randomButton, 6)
+
+hacerArrastrable(specHeader, SpectatePanel)
+
+local function getSpectatorTargets()
+    local currentTarget = specTargets[specIndex]
+    specTargets = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= Player and plr.Parent == Players then
+            table.insert(specTargets, plr)
+        end
+    end
+    if currentTarget then
+        for i, plr in ipairs(specTargets) do
+            if plr == currentTarget then
+                specIndex = i
+                break
+            end
+        end
+    end
+    specIndex = math.clamp(specIndex, 1, math.max(1, #specTargets))
+end
+
+local function getPlayerKills(plr)
+    local stats = plr and plr:FindFirstChild("leaderstats")
+    if not stats then return "--" end
+    for _, stat in ipairs(stats:GetChildren()) do
+        local n = string.lower(stat.Name)
+        if n == "kills" or n == "kos" or n == "eliminations" then
+            return tostring(stat.Value)
+        end
+    end
+    return "--"
+end
+
+local function updateSpectator()
+    getSpectatorTargets()
+    local target = specTargets[specIndex]
+    if not specEnabled then return end
+    if not target then
+        specName.Text = "Jugador: ninguno"
+        specKills.Text = "Kills: --"
+        specHealth.Text = "Vida: --"
+        return
+    end
+    specName.Text = "Jugador: " .. target.DisplayName
+    specKills.Text = "Kills: " .. getPlayerKills(target)
+    local character = target.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        specHealth.Text = string.format("Vida: %d / %d", math.floor(humanoid.Health), math.floor(humanoid.MaxHealth))
+        local camera = Workspace.CurrentCamera
+        if camera and camera.CameraSubject ~= humanoid then
+            camera.CameraSubject = humanoid
+        end
+    else
+        specHealth.Text = "Vida: sin personaje"
+    end
+end
+
+local function chooseRandomPlayer()
+    getSpectatorTargets()
+    if #specTargets == 0 then
+        specName.Text = "Jugador: no hay jugadores"
+        specKills.Text = "Kills: --"
+        specHealth.Text = "Vida: --"
+        return
+    end
+    if #specTargets == 1 then
+        specIndex = 1
+    else
+        local previous = specIndex
+        repeat
+            specIndex = math.random(1, #specTargets)
+        until specIndex ~= previous
+    end
+    updateSpectator()
+end
+
+randomButton.Activated:Connect(chooseRandomPlayer)
+
+local function resetCamera()
+    local character = Player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local camera = Workspace.CurrentCamera
+    if humanoid and camera then
+        camera.CameraSubject = humanoid
+    end
+end
+
+--============================================================
+-- OBSERVAR: mi personaje dorado + flecha "Tu" sobre mi cabeza
+--============================================================
+
+local GOLD = Color3.fromRGB(255, 200, 40)
+local selfHighlight, selfBillboard
+
+local function removeSelfMarker()
+    if selfHighlight then selfHighlight:Destroy() selfHighlight = nil end
+    if selfBillboard then selfBillboard:Destroy() selfBillboard = nil end
+end
+
+local function createSelfMarker()
+    removeSelfMarker()
+
+    local character = Player.Character
+    if not character then return end
+
+    local head = character:FindFirstChild("Head") or getRoot(character)
+    if not head then return end
+
+    -- Personaje en amarillo dorado (visible incluso detras de paredes)
+    selfHighlight = Instance.new("Highlight")
+    selfHighlight.Name = "MaguieHud_SelfHighlight"
+    selfHighlight.Adornee = character
+    selfHighlight.FillColor = GOLD
+    selfHighlight.OutlineColor = GOLD
+    selfHighlight.FillTransparency = 0.1
+    selfHighlight.OutlineTransparency = 0
+    selfHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    selfHighlight.Parent = Gui
+
+    -- Texto "Tú" con una flecha apuntando hacia la cabeza
+    selfBillboard = Instance.new("BillboardGui")
+    selfBillboard.Name = "MaguieHud_SelfArrow"
+    -- El centro del billboard queda justo encima de la cabeza y el contenido
+    -- ocupa solo la mitad de arriba: asi la punta de la flecha siempre toca la
+    -- cabeza, sin importar la distancia de la camara.
+    selfBillboard.Size = UDim2.fromOffset(70, 112)
+    selfBillboard.StudsOffsetWorldSpace = Vector3.new(0, (head.Size.Y / 2) + 0.3, 0)
+    selfBillboard.AlwaysOnTop = true
+    selfBillboard.Adornee = head
+    selfBillboard.Parent = Gui
+
+    local tuLabel = Instance.new("TextLabel")
+    tuLabel.Size = UDim2.new(1, 0, 0.25, 0)
+    tuLabel.Position = UDim2.new(0, 0, 0, 0)
+    tuLabel.TextYAlignment = Enum.TextYAlignment.Bottom
+    tuLabel.BackgroundTransparency = 1
+    tuLabel.Text = "Tú"
+    tuLabel.TextColor3 = GOLD
+    tuLabel.TextStrokeTransparency = 0
+    tuLabel.Font = Enum.Font.GothamBlack
+    tuLabel.TextSize = 22
+    tuLabel.Parent = selfBillboard
+
+    local flecha = Instance.new("TextLabel")
+    flecha.Size = UDim2.new(1, 0, 0.25, 0)
+    flecha.Position = UDim2.new(0, 0, 0.25, 0)
+    flecha.TextYAlignment = Enum.TextYAlignment.Bottom
+    flecha.BackgroundTransparency = 1
+    flecha.Text = "▼"
+    flecha.TextColor3 = GOLD
+    flecha.TextStrokeTransparency = 0
+    flecha.Font = Enum.Font.GothamBold
+    flecha.TextSize = 24
+    flecha.Parent = selfBillboard
+end
+
+-- Si reapareces con el spectate activo, se vuelve a poner
+connect(Player.CharacterAdded, function()
+    task.wait(0.5)
+    if destroyed or not specEnabled then return end
+    createSelfMarker()
+end)
+
+task.spawn(function()
+    while not destroyed and Gui.Parent do
+        if specEnabled then updateSpectator() end
+        task.wait(0.35)
+    end
+end)
+
+--============================================================
+-- LOCK: camara fija en la cabeza del jugador mas cercano
+--============================================================
+
+local LOCK_OFF = Color3.fromRGB(105, 105, 105)
+local LOCK_TRANSPARENCIA = 0.15
+local LOCK_DISTANCIA = 10  -- distancia de la camara detras de mi personaje
+local LOCK_ALTURA = 2.2    -- altura de la camara sobre mi personaje
+local LOCK_LATERAL = 2.5   -- camara al lado del personaje (positivo = derecha, negativo = izquierda)
+local MIRA_COLOR = Color3.fromRGB(255, 70, 70)
+local LOCK_TRANSPARENCIA_ON = 0.7 -- al presionarlo solo se vuelve mas transparente
+
+local lockActivo = false
+local lockTarget = nil
+local posicionBloqueada = false
+local setLockSwitch -- lo asigna la seccion LOCK
+
+-- Boton flotante (arrastrable)
+local lockHolder = Instance.new("Frame")
+lockHolder.Name = "LockHolder"
+lockHolder.Size = UDim2.fromOffset(90, 90)
+lockHolder.Position = UDim2.new(0.75, 0, 0.5, 0)
+lockHolder.BackgroundTransparency = 1
+lockHolder.ZIndex = 5
+lockHolder.Parent = Gui
+
+local lockButton = Instance.new("TextButton")
+lockButton.Name = "LockButton"
+lockButton.Size = UDim2.fromOffset(90, 90)
+lockButton.Position = UDim2.fromOffset(0, 0)
+lockButton.BackgroundColor3 = LOCK_OFF
+lockButton.BackgroundTransparency = LOCK_TRANSPARENCIA
+lockButton.AutoButtonColor = false
+lockButton.Text = "LOCK"
+lockButton.TextColor3 = WHITE
+lockButton.TextSize = 17
+lockButton.Font = Enum.Font.GothamBold
+lockButton.ZIndex = 5
+lockButton.Parent = lockHolder
+corner(lockButton, 45)
+
+-- Anillo blanco transparente DENTRO del boton (al 90% de su tamano)
+local lockAnillo = Instance.new("Frame")
+lockAnillo.Name = "Anillo"
+lockAnillo.AnchorPoint = Vector2.new(0.5, 0.5)
+lockAnillo.Position = UDim2.fromScale(0.5, 0.5)
+lockAnillo.Size = UDim2.fromScale(0.9, 0.9)
+lockAnillo.BackgroundTransparency = 1
+lockAnillo.Active = false
+lockAnillo.ZIndex = 5
+lockAnillo.Parent = lockButton
+
+local lockAnilloCorner = Instance.new("UICorner")
+lockAnilloCorner.CornerRadius = UDim.new(1, 0)
+lockAnilloCorner.Parent = lockAnillo
+
+local lockStroke = Instance.new("UIStroke")
+lockStroke.Thickness = 2
+lockStroke.Color = WHITE
+lockStroke.Transparency = 0.25
+lockStroke.Parent = lockAnillo
+
+-- Toque suave: el boton se "hunde" un poco al presionarlo
+local lockEscala = Instance.new("UIScale")
+lockEscala.Scale = 1
+lockEscala.Parent = lockButton
+
+local function presionarLock(abajo)
+    TweenService:Create(lockEscala,
+        TweenInfo.new(abajo and 0.08 or 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Scale = abajo and 0.9 or 1 }):Play()
+end
+
+lockButton.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        presionarLock(true)
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        presionarLock(false)
+    end
+end)
+
+local estadoLockHolder = hacerArrastrable(lockButton, lockHolder, function()
+    return posicionBloqueada
+end, { suave = true, umbral = 14 })
+
+local function actualizarBotonLock()
+    local presionado = lockActivo
+    local info = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+    TweenService:Create(lockButton, info, {
+        BackgroundTransparency = presionado and LOCK_TRANSPARENCIA_ON or LOCK_TRANSPARENCIA,
+        TextTransparency = presionado and 0.4 or 0,
+    }):Play()
+
+    TweenService:Create(lockStroke, info, {
+        Transparency = presionado and 0.7 or 0.25,
+    }):Play()
+end
+
+-- Mira sobre el jugador marcado (su tamano depende de la distancia)
+local mira = Instance.new("BillboardGui")
+mira.Name = "MaguieHud_LockMira"
+mira.Size = UDim2.fromOffset(120, 110)
+mira.AlwaysOnTop = true
+mira.Enabled = false
+mira.Parent = Gui
+
+local miraCuadro = Instance.new("Frame")
+miraCuadro.AnchorPoint = Vector2.new(0.5, 0.5)
+miraCuadro.Position = UDim2.fromScale(0.5, 0.5)
+miraCuadro.Size = UDim2.fromOffset(60, 60)
+miraCuadro.BackgroundTransparency = 1
+miraCuadro.Parent = mira
+
+local miraAro = Instance.new("Frame")
+miraAro.AnchorPoint = Vector2.new(0.5, 0.5)
+miraAro.Position = UDim2.fromScale(0.5, 0.5)
+miraAro.Size = UDim2.fromScale(0.7, 0.7)
+miraAro.BackgroundTransparency = 1
+miraAro.Parent = miraCuadro
+
+local miraAroCorner = Instance.new("UICorner")
+miraAroCorner.CornerRadius = UDim.new(1, 0)
+miraAroCorner.Parent = miraAro
+
+local miraAroStroke = Instance.new("UIStroke")
+miraAroStroke.Thickness = 2
+miraAroStroke.Color = MIRA_COLOR
+miraAroStroke.Parent = miraAro
+
+local function miraMarca(posicion, tamano)
+    local f = Instance.new("Frame")
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.Position = posicion
+    f.Size = tamano
+    f.BackgroundColor3 = MIRA_COLOR
+    f.BorderSizePixel = 0
+    f.Parent = miraCuadro
+    return f
+end
+
+miraMarca(UDim2.fromScale(0.5, 0.15), UDim2.new(0, 2, 0.16, 0))  -- arriba
+miraMarca(UDim2.fromScale(0.5, 0.85), UDim2.new(0, 2, 0.16, 0))  -- abajo
+miraMarca(UDim2.fromScale(0.15, 0.5), UDim2.new(0.16, 0, 0, 2))  -- izquierda
+miraMarca(UDim2.fromScale(0.85, 0.5), UDim2.new(0.16, 0, 0, 2))  -- derecha
+
+local miraPunto = miraMarca(UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(5, 5))
+miraPunto.BackgroundColor3 = WHITE
+corner(miraPunto, 3)
+
+local miraNombre = Instance.new("TextLabel")
+miraNombre.AnchorPoint = Vector2.new(0.5, 0)
+miraNombre.BackgroundTransparency = 1
+miraNombre.Position = UDim2.new(0.5, 0, 0.5, 32)
+miraNombre.Size = UDim2.new(1, 0, 0, 18)
+miraNombre.TextColor3 = WHITE
+miraNombre.TextStrokeTransparency = 0.3
+miraNombre.Font = Enum.Font.GothamBold
+miraNombre.TextSize = 12
+miraNombre.Parent = mira
+
+-- La mira abarca todo el personaje: grande de cerca, chica de lejos
+local function ajustarMira(camera, objetivoChar, aim)
+    local distancia = math.max((camera.CFrame.Position - aim.Position).Magnitude, 1)
+    local _, tamano = objetivoChar:GetBoundingBox()
+    local fov = math.rad(camera.FieldOfView)
+    local px = tamano.Y * camera.ViewportSize.Y / (2 * math.tan(fov / 2) * distancia)
+    local lado = math.clamp(px, 34, 170)
+
+    miraCuadro.Size = UDim2.fromOffset(lado, lado)
+    mira.Size = UDim2.fromOffset(math.max(lado, 120), lado + 50)
+    miraNombre.Position = UDim2.new(0.5, 0, 0.5, lado / 2 + 2)
+end
+
+local function ocultarMira()
+    mira.Enabled = false
+    mira.Adornee = nil
+end
+
+-- Control de la camara (Scriptable mientras el lock tenga objetivo)
+local lockCamaraTomada = false
+local lockCamaraTipo
+
+local function tomarCamara(camera)
+    if lockCamaraTomada then return end
+    lockCamaraTipo = camera.CameraType
+    camera.CameraType = Enum.CameraType.Scriptable
+    lockCamaraTomada = true
+end
+
+local function soltarCamara()
+    if not lockCamaraTomada then return end
+    lockCamaraTomada = false
+    local camera = Workspace.CurrentCamera
+    if camera then
+        camera.CameraType = lockCamaraTipo or Enum.CameraType.Custom
+    end
+    lockCamaraTipo = nil
+end
+
+local lockRayParams = RaycastParams.new()
+lockRayParams.FilterType = Enum.RaycastFilterType.Exclude
+lockRayParams.RespectCanCollide = true
+
+-- Parte del cuerpo a la que se apunta (torso)
+local function getAimPart(character)
+    return character:FindFirstChild("UpperTorso")
+        or character:FindFirstChild("Torso")
+        or character:FindFirstChild("HumanoidRootPart")
+end
+
+-- Al soltar el lock: personaje, camara y mira vuelven a la normalidad
+local function soltarPersonaje()
+    local character = Player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then humanoid.AutoRotate = true end
+    soltarCamara()
+    ocultarMira()
+end
+
+-- Jugador vivo mas cercano
+local function getClosestPlayer()
+    local character = Player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local closest = nil
+    local shortest = math.huge
+
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= Player and other.Character then
+            local otherRoot = other.Character:FindFirstChild("HumanoidRootPart")
+            local aim = getAimPart(other.Character)
+            local humanoid = other.Character:FindFirstChildOfClass("Humanoid")
+
+            if otherRoot and aim and humanoid and humanoid.Health > 0 then
+                local distance = (root.Position - otherRoot.Position).Magnitude
+                if distance < shortest then
+                    shortest = distance
+                    closest = other
+                end
+            end
+        end
+    end
+
+    return closest
+end
+
+local function aplicarLock(value)
+    if value then
+        lockTarget = getClosestPlayer()
+        if lockTarget then
+            lockActivo = true
+        else
+            -- Sin jugadores cerca: se regresa el switch a apagado
+            lockActivo = false
+            if setLockSwitch then
+                task.defer(function() setLockSwitch(false) end)
+            end
+        end
+    else
+        lockActivo = false
+        lockTarget = nil
+        soltarPersonaje()
+    end
+    actualizarBotonLock()
+end
+
+lockButton.Activated:Connect(function()
+    if estadoLockHolder.movido then return end
+    if setLockSwitch then
+        setLockSwitch(not lockActivo)
+    else
+        aplicarLock(not lockActivo)
+    end
+end)
+
+local miraObjetivo = nil
+
+RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    if destroyed or not lockActivo then return end
+
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+
+    -- Objetivo: el jugador vivo mas cercano
+    if not lockTarget or not lockTarget.Character then
+        lockTarget = getClosestPlayer()
+    end
+
+    local objetivoChar = lockTarget and lockTarget.Character
+    local aim = objetivoChar and getAimPart(objetivoChar)
+    local humanoid = objetivoChar and objetivoChar:FindFirstChildOfClass("Humanoid")
+
+    if not (aim and humanoid and humanoid.Health > 0) then
+        -- Sin objetivo: se devuelve la camara normal hasta que haya alguien
+        lockTarget = nil
+        miraObjetivo = nil
+        soltarCamara()
+        ocultarMira()
+        return
+    end
+
+    -- Mi personaje
+    local myCharacter = Player.Character
+    local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
+    local myHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
+
+    if not (myRoot and myHumanoid and myHumanoid.Health > 0) then
+        soltarCamara()
+        ocultarMira()
+        return
+    end
+
+    tomarCamara(camera)
+
+    local pivot = myRoot.Position + Vector3.new(0, 1.5, 0)
+    local aimPos = aim.Position
+
+    -- Direccion horizontal hacia el objetivo
+    local plano = Vector3.new(aimPos.X - pivot.X, 0, aimPos.Z - pivot.Z)
+    if plano.Magnitude < 0.5 then
+        local look = camera.CFrame.LookVector
+        plano = Vector3.new(look.X, 0, look.Z)
+        if plano.Magnitude < 0.01 then plano = Vector3.new(0, 0, -1) end
+    end
+    plano = plano.Unit
+
+    -- Camara detras de MI personaje y corrida hacia un lado (sobre el hombro),
+    -- mirando al objetivo: el personaje no tapa el centro de la pantalla
+    local derecha = plano:Cross(Vector3.yAxis)
+    local deseada = pivot - plano * LOCK_DISTANCIA + derecha * LOCK_LATERAL + Vector3.new(0, LOCK_ALTURA, 0)
+
+    -- Si hay una pared en medio, la camara se acerca en vez de atravesarla o atascarse
+    lockRayParams.FilterDescendantsInstances = { myCharacter, objetivoChar }
+    local hit = Workspace:Raycast(pivot, deseada - pivot, lockRayParams)
+    if hit then
+        deseada = hit.Position + hit.Normal * 0.5
+    end
+
+    camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(deseada, aimPos), 1 - math.exp(-16 * dt))
+
+    -- Mi personaje tambien mira al objetivo, aunque camine en otra direccion
+    myHumanoid.AutoRotate = false
+    if not myHumanoid.Sit then
+        local objetivoPlano = Vector3.new(aimPos.X, myRoot.Position.Y, aimPos.Z)
+        if (objetivoPlano - myRoot.Position).Magnitude > 0.1 then
+            local giro = CFrame.lookAt(myRoot.Position, objetivoPlano)
+            myRoot.CFrame = myRoot.CFrame:Lerp(giro, 1 - math.exp(-22 * dt))
+        end
+    end
+
+    -- Mira sobre el jugador marcado
+    if mira.Adornee ~= aim then mira.Adornee = aim end
+    if miraObjetivo ~= lockTarget then
+        miraObjetivo = lockTarget
+        miraNombre.Text = lockTarget.DisplayName
+    end
+    ajustarMira(camera, objetivoChar, aim)
+    mira.Enabled = true
+end)
+
+--============================================================
+-- RENDIMIENTO: opciones para ganar FPS (todas reversibles)
+--============================================================
+
+local Lighting = game:GetService("Lighting")
+
+-- Crea un optimizador: recorre `raiz`, aplica un cambio a todo lo que cumpla
+-- el filtro (guardando el valor original) y lo revierte al apagarlo.
+-- Tambien atiende lo que aparezca despues mientras este activo.
+local function crearOptimizador(raiz, filtro, aplicar, revertir)
+    local originales = setmetatable({}, { __mode = "k" })
+    local conexion
+    local version = 0
+
+    local function procesar(inst)
+        if originales[inst] ~= nil or not filtro(inst) then return end
+        local ok, valor = pcall(aplicar, inst)
+        if ok then originales[inst] = { valor = valor } end
+    end
+
+    return function(activar)
+        version += 1
+        local miVersion = version
+
+        if activar then
+            if not conexion then
+                conexion = connect(raiz.DescendantAdded, procesar)
+            end
+            task.spawn(function()
+                local n = 0
+                for _, inst in ipairs(raiz:GetDescendants()) do
+                    if destroyed or version ~= miVersion then return end
+                    procesar(inst)
+                    n += 1
+                    if n % 300 == 0 then task.wait() end
+                end
+            end)
+        else
+            if conexion then
+                conexion:Disconnect()
+                conexion = nil
+            end
+            task.spawn(function()
+                local lista = {}
+                for inst, dato in pairs(originales) do
+                    table.insert(lista, { inst, dato })
+                end
+                local n = 0
+                for _, par in ipairs(lista) do
+                    if version ~= miVersion then return end
+                    local inst, dato = par[1], par[2]
+                    if inst.Parent ~= nil then
+                        pcall(revertir, inst, dato.valor)
+                    end
+                    originales[inst] = nil
+                    n += 1
+                    if n % 300 == 0 then task.wait() end
+                end
+            end)
+        end
+    end
+end
+
+local function esDeClase(inst, clases)
+    for _, clase in ipairs(clases) do
+        if inst:IsA(clase) then return true end
+    end
+    return false
+end
+
+local CLASES_EFECTOS = { "BloomEffect", "BlurEffect", "DepthOfFieldEffect", "SunRaysEffect" }
+local CLASES_PARTICULAS = { "ParticleEmitter", "Trail", "Beam", "Smoke", "Fire", "Sparkles" }
+
+local function apagar(inst)
+    local original = inst.Enabled
+    inst.Enabled = false
+    return original
+end
+
+local function restaurarEnabled(inst, original)
+    inst.Enabled = original
+end
+
+local optEfectos = crearOptimizador(Lighting,
+    function(inst) return esDeClase(inst, CLASES_EFECTOS) end,
+    apagar, restaurarEnabled)
+
+local optParticulas = crearOptimizador(Workspace,
+    function(inst) return esDeClase(inst, CLASES_PARTICULAS) end,
+    apagar, restaurarEnabled)
+
+local optMateriales = crearOptimizador(Workspace,
+    function(inst) return inst:IsA("BasePart") and not inst:IsA("Terrain") end,
+    function(inst)
+        local original = inst.Material
+        inst.Material = Enum.Material.SmoothPlastic
+        return original
+    end,
+    function(inst, original) inst.Material = original end)
+
+local optDecals = crearOptimizador(Workspace,
+    function(inst) return inst:IsA("Decal") end,
+    function(inst)
+        local original = inst.Transparency
+        inst.Transparency = 1
+        return original
+    end,
+    function(inst, original) inst.Transparency = original end)
+
+-- Graficos al minimo
+local calidadOriginal
+local function setGraficosMinimos(value)
+    pcall(function()
+        local render = settings().Rendering
+        if value then
+            if calidadOriginal == nil then calidadOriginal = render.QualityLevel end
+            render.QualityLevel = Enum.QualityLevel.Level01
+        elseif calidadOriginal ~= nil then
+            render.QualityLevel = calidadOriginal
+            calidadOriginal = nil
+        end
+    end)
+end
+
+-- Sin sombras
+local sombrasOriginal
+local function setSinSombras(value)
+    if value then
+        if sombrasOriginal == nil then sombrasOriginal = Lighting.GlobalShadows end
+        Lighting.GlobalShadows = false
+    elseif sombrasOriginal ~= nil then
+        Lighting.GlobalShadows = sombrasOriginal
+        sombrasOriginal = nil
+    end
+end
+
+-- Terreno y agua simples
+local TERRENO_VALORES = {
+    WaterWaveSize = 0,
+    WaterWaveSpeed = 0,
+    WaterReflectance = 0,
+    Decoration = false,
+}
+local terrenoOriginal
+
+local function setTerrenoSimple(value)
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if not terrain then return end
+
+    if value then
+        if not terrenoOriginal then terrenoOriginal = {} end
+        for prop, nuevo in pairs(TERRENO_VALORES) do
+            if terrenoOriginal[prop] == nil then
+                local ok, actual = pcall(function() return terrain[prop] end)
+                if ok then terrenoOriginal[prop] = { valor = actual } end
+            end
+            pcall(function() terrain[prop] = nuevo end)
+        end
+    elseif terrenoOriginal then
+        for prop, dato in pairs(terrenoOriginal) do
+            pcall(function() terrain[prop] = dato.valor end)
+        end
+        terrenoOriginal = nil
+    end
+end
+
+-- Lista de opciones (nombre + funcion que recibe true / false)
+local opcionesRendimiento = {
+    { nombre = "Gráficos mínimos", fn = setGraficosMinimos },
+    { nombre = "Sin sombras", fn = setSinSombras },
+    { nombre = "Sin efectos de luz", fn = optEfectos },
+    { nombre = "Sin partículas", fn = optParticulas },
+    { nombre = "Texturas simples", fn = function(value)
+        optMateriales(value)
+        optDecals(value)
+    end },
+    { nombre = "Terreno y agua simples", fn = setTerrenoSimple },
+}
+
+local function restaurarRendimiento()
+    for _, op in ipairs(opcionesRendimiento) do
+        pcall(op.fn, false)
+    end
+end
+
+--============================================================
+-- CONSTRUCTOR DE SECCIONES
+-- Si algo falla dentro de una seccion, se muestra el error en
+-- esa pagina (y en la consola) en vez de dejarla en blanco.
+--============================================================
+
+local function construir(nombre, fn)
+    local page = Paginas[nombre]
+    if not page then
+        warn("[Maguie Hud] No existe la seccion: " .. tostring(nombre))
+        return
+    end
+    local ok, err = pcall(fn, page)
+    if not ok then
+        warn("[Maguie Hud] Error en la seccion " .. nombre .. ": " .. tostring(err))
+        local l = texto(page, "Error en esta seccion: " .. tostring(err), Color3.fromRGB(255, 110, 110))
+        l.Size = UDim2.new(1, -5, 0, 70)
+        l.TextWrapped = true
+        l.TextYAlignment = Enum.TextYAlignment.Top
+    end
+end
+
+--============================================================
+-- SECCION 1: ESP (un solo switch para amigos y enemigos)
+--============================================================
+
+local setESP
+
+construir(S_ESP, function(p)
+    section(p, "ESP")
+
+    setESP = select(2, toggle(p, "ESP", false, function(value)
+        Config.ESP = value
+        if value then scanPlayers() else clearAll() end
+    end))
+
+    toggle(p, "Mostrar nombres", true, function(value)
+        Config.Names = value
+    end)
+
+    -- Alcance
+    section(p, "ALCANCE")
+
+    local distanceLabel = texto(p, "Distancia máxima: " .. Config.MaxDistance, WHITE)
+
+    local distanceRow = Instance.new("Frame")
+    distanceRow.Size = UDim2.new(1, -5, 0, 35)
+    distanceRow.BackgroundTransparency = 1
+    ordenar(p, distanceRow)
+    distanceRow.Parent = p
+
+    local function distanceButton(title, x, callback)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.5, -4, 1, 0)
+        b.Position = UDim2.new(x, 0, 0, 0)
+        b.BackgroundColor3 = ROW
+        b.Text = title
+        b.TextColor3 = ACCENT
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.Parent = distanceRow
+        corner(b, 6)
+        b.Activated:Connect(callback)
+    end
+
+    distanceButton("- 500", 0, function()
+        Config.MaxDistance = math.max(100, Config.MaxDistance - 500)
+        distanceLabel.Text = "Distancia máxima: " .. Config.MaxDistance
+    end)
+
+    distanceButton("+ 500", 0.5, function()
+        Config.MaxDistance = math.min(10000, Config.MaxDistance + 500)
+        distanceLabel.Text = "Distancia máxima: " .. Config.MaxDistance
+    end)
+
+    -- Colores (paleta: toca el color que quieras)
+    section(p, "COLORES")
+
+    paleta(p, "Color de amigos", Config.AllyColor, function(color)
+        Config.AllyColor = color
+    end)
+
+    paleta(p, "Color de enemigos", Config.EnemyColor, function(color)
+        Config.EnemyColor = color
+    end)
+
+    -- Mantenimiento del ESP
+    section(p, "MANTENIMIENTO")
+
+    action(p, "DESACTIVAR ESP", Color3.fromRGB(135, 45, 45), function()
+        if setESP then setESP(false) end
+    end)
+
+    action(p, "RESTAURAR ESP ACTIVADO", Color3.fromRGB(40, 105, 75), function()
+        if Config.ESP then
+            clearAll()
+            scanPlayers()
+        end
+    end)
+end)
+
+--============================================================
+-- SECCION 2: OBSERVAR (spectate)
+--============================================================
+
+construir(S_OBSERVAR, function(p)
+    section(p, "MODO ESPECTADOR")
+
+    toggle(p, "Spectate", false, function(value)
+        specEnabled = value
+        SpectatePanel.Visible = value
+        if value then
+            createSelfMarker()
+            chooseRandomPlayer()
+        else
+            removeSelfMarker()
+            resetCamera()
+        end
+    end)
+
+end)
+
+--============================================================
+-- SECCION 4: RENDIMIENTO
+--============================================================
+
+construir(S_RENDIMIENTO, function(p)
+    section(p, "RENDIMIENTO")
+
+    local setters = {}
+
+    for _, op in ipairs(opcionesRendimiento) do
+        local set = select(2, toggle(p, op.nombre, false, function(value)
+            pcall(op.fn, value)
+        end))
+        table.insert(setters, set)
+    end
+
+    action(p, "ACTIVAR TODO", Color3.fromRGB(40, 105, 75), function()
+        for _, set in ipairs(setters) do set(true) end
+    end)
+
+    action(p, "RESTAURAR TODO", Color3.fromRGB(135, 45, 45), function()
+        for _, set in ipairs(setters) do set(false) end
+    end)
+end)
+
+--============================================================
+-- SECCIONES 5 A 9: vacias, listas para nuevas mecanicas
+--============================================================
+
+for i = 5, 9 do
+    construir("SECCION " .. i, function(p)
+        section(p, "SECCION " .. i)
+    end)
+end
+
+--============================================================
+-- SECCION 3: LOCK
+--============================================================
+
+construir(S_LOCK, function(p)
+    section(p, "LOCK")
+
+    setLockSwitch = select(2, toggle(p, "Lock", false, aplicarLock))
+
+    toggle(p, "Botón Lock", true, function(value)
+        lockHolder.Visible = value
+    end)
+
+    toggle(p, "Mover botón", true, function(value)
+        posicionBloqueada = not value
+    end)
+end)
+
+--============================================================
+-- SECCION 10: INFO
+--============================================================
+
+construir(S_INFO, function(p)
+    section(p, "MAGUIE HUD")
+    texto(p, "Creditos: Roysgames company", ACCENT)
+end)
+
+--============================================================
+-- TRACKING: EVENTOS DE JUGADORES
+--============================================================
+
+local function watchPlayer(plr)
+    if plr == Player then return end
+
+    connect(plr.CharacterAdded, function(character)
+        task.wait(0.5)
+        if destroyed or not Config.ESP then return end
+        local kind = getPlayerKind(plr)
+        if kind and character.Parent then
+            createESP(character, kind)
+        end
+    end)
+
+    connect(plr.CharacterRemoving, function(character)
+        removeESP(character)
+    end)
+
+    connect(plr:GetPropertyChangedSignal("Team"), function()
+        if Config.ESP then scanPlayers() end
+    end)
+
+    if Config.ESP and plr.Character then
+        local kind = getPlayerKind(plr)
+        if kind then createESP(plr.Character, kind) end
+    end
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+    watchPlayer(plr)
+end
+
+connect(Players.PlayerAdded, watchPlayer)
+
+connect(Players.PlayerRemoving, function(plr)
+    if plr.Character then removeESP(plr.Character) end
+end)
+
+--============================================================
+-- ACTUALIZACION CONSTANTE (10 veces por segundo)
+--============================================================
+
+local elapsed = 0
+
+connect(RunService.Heartbeat, function(dt)
+    if destroyed then return end
+
+    elapsed += dt
+    if elapsed < 0.10 then return end
+    elapsed = 0
+
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+    local cameraPosition = camera.CFrame.Position
+
+    for model, data in pairs(tracked) do
+        if not model.Parent or not isAlive(model) then
+            removeESP(model)
+            continue
+        end
+
+        local targetPlayer = Players:GetPlayerFromCharacter(model)
+
+        -- Si cambio de equipo / resulto ser amigo, se actualiza su tipo
+        if targetPlayer then
+            local kind = getPlayerKind(targetPlayer)
+            if kind then data.Kind = kind end
+        end
+
+        -- Color siempre al dia con la paleta
+        local color = colorFor(data.Kind)
+        data.Highlight.FillColor = color
+        data.Highlight.OutlineColor = color
+        data.Label.TextColor3 = color
+
+        local root = data.Root
+        if not root or not root.Parent then
+            root = getRoot(model)
+            data.Root = root
+            if root then data.Billboard.Adornee = root end
+        end
+
+        if not root then
+            data.Highlight.Enabled = false
+            data.Billboard.Enabled = false
+            continue
+        end
+
+        local distance = (cameraPosition - root.Position).Magnitude
+        local visible = Config.ESP and distance <= Config.MaxDistance
+
+        data.Highlight.Enabled = visible
+        data.Billboard.Enabled = visible and Config.Names
+
+        if visible and Config.Names then
+            data.Label.Text = targetPlayer and targetPlayer.DisplayName or model.Name
+        end
+
+        data.Billboard.MaxDistance = Config.MaxDistance
+    end
+end)
+
+--============================================================
+-- ESCANEO PERIODICO (jugadores nuevos, respawns, cambios)
+--============================================================
+
+task.spawn(function()
+    while not destroyed and Gui.Parent do
+        task.wait(1)
+        if destroyed then break end
+        if Config.ESP then scanPlayers() end
+    end
+end)
+
+--============================================================
+-- DESTROY
+--============================================================
+
+destroyHub = function()
+    if destroyed then return end
+    destroyed = true
+
+    pcall(function() RunService:UnbindFromRenderStep("MaguieHud_PlayerLock") end)
+    pcall(restaurarRendimiento)
+    pcall(soltarPersonaje)
+
+    for _, connection in ipairs(connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+
+    for model in pairs(tracked) do
+        removeESP(model)
+    end
+    table.clear(tracked)
+
+    resetCamera()
+
+    if Gui then Gui:Destroy() end
+
+    _G.MaguieHud_Destroy = nil
+    print("[MAGUIE HUD] Panel y efectos eliminados")
+end
+
+_G.MaguieHud_Destroy = destroyHub
+
+--============================================================
+-- INICIO
+--============================================================
+
+mostrar(S_ESP, false)
+
+-- Animacion de apertura
+escala.Scale = 0.05
+alternarPanel(true)
+
+print("======================================")
+print("       MAGUIE HUD | Roysgames company")
+print("       GUI: LOADED")
+print("       TEAM / ENEMY ESP: READY")
+print("======================================")
