@@ -7,7 +7,7 @@
     SECCIONES (lo relacionado va junto en una sola seccion):
      1. ESP          -> un solo switch: amigos y enemigos, nombres, alcance, colores
      2. OBSERVAR     -> modo espectador + panel flotante
-     3. LOCK         -> camara y personaje fijos en el cuerpo del jugador mas cercano + boton flotante
+     3. LOCK         -> camara y personaje fijos en el jugador que esta enfrente + boton flotante
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
      5 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
@@ -952,8 +952,8 @@ end)
 local LOCK_OFF = Color3.fromRGB(105, 105, 105)
 local LOCK_TRANSPARENCIA = 0.15
 local LOCK_DISTANCIA = 10  -- distancia de la camara detras de mi personaje
-local LOCK_ALTURA = 2.2    -- altura de la camara sobre mi personaje
-local LOCK_LATERAL = 2.5   -- camara al lado del personaje (positivo = derecha, negativo = izquierda)
+local LOCK_ALTURA = 0.5    -- altura de la camara sobre mi personaje
+local LOCK_LATERAL = -3.0  -- camara al lado del personaje (positivo = derecha, negativo = izquierda)
 local MIRA_COLOR = Color3.fromRGB(255, 70, 70)
 local LOCK_TRANSPARENCIA_ON = 0.7 -- al presionarlo solo se vuelve mas transparente
 
@@ -1171,37 +1171,41 @@ local function soltarPersonaje()
     ocultarMira()
 end
 
--- Jugador vivo mas cercano
-local function getClosestPlayer()
-    local character = Player.Character
-    local root = character and character:FindFirstChild("HumanoidRootPart")
-    if not root then return nil end
+-- Jugador vivo que esta enfrente: el mas cercano al centro de la pantalla
+local function getObjetivoEnfrente()
+    local camera = Workspace.CurrentCamera
+    if not camera then return nil end
 
-    local closest = nil
-    local shortest = math.huge
+    local viewport = camera.ViewportSize
+    local centro = Vector2.new(viewport.X / 2, viewport.Y / 2)
+
+    local mejor = nil
+    local mejorDistancia = math.huge
 
     for _, other in ipairs(Players:GetPlayers()) do
         if other ~= Player and other.Character then
-            local otherRoot = other.Character:FindFirstChild("HumanoidRootPart")
             local aim = getAimPart(other.Character)
             local humanoid = other.Character:FindFirstChildOfClass("Humanoid")
 
-            if otherRoot and aim and humanoid and humanoid.Health > 0 then
-                local distance = (root.Position - otherRoot.Position).Magnitude
-                if distance < shortest then
-                    shortest = distance
-                    closest = other
+            if aim and humanoid and humanoid.Health > 0 then
+                local punto, enPantalla = camera:WorldToViewportPoint(aim.Position)
+                if enPantalla then
+                    local d = (Vector2.new(punto.X, punto.Y) - centro).Magnitude
+                    if d < mejorDistancia then
+                        mejorDistancia = d
+                        mejor = other
+                    end
                 end
             end
         end
     end
 
-    return closest
+    return mejor
 end
 
 local function aplicarLock(value)
     if value then
-        lockTarget = getClosestPlayer()
+        lockTarget = getObjetivoEnfrente()
         if lockTarget then
             lockActivo = true
         else
@@ -1217,6 +1221,15 @@ local function aplicarLock(value)
         soltarPersonaje()
     end
     actualizarBotonLock()
+end
+
+-- Apaga el lock completo (switch, boton, camara, personaje y mira)
+local function desactivarLock()
+    if setLockSwitch then
+        setLockSwitch(false)
+    else
+        aplicarLock(false)
+    end
 end
 
 lockButton.Activated:Connect(function()
@@ -1236,32 +1249,25 @@ RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.V
     local camera = Workspace.CurrentCamera
     if not camera then return end
 
-    -- Objetivo: el jugador vivo mas cercano
-    if not lockTarget or not lockTarget.Character then
-        lockTarget = getClosestPlayer()
-    end
-
-    local objetivoChar = lockTarget and lockTarget.Character
-    local aim = objetivoChar and getAimPart(objetivoChar)
-    local humanoid = objetivoChar and objetivoChar:FindFirstChildOfClass("Humanoid")
-
-    if not (aim and humanoid and humanoid.Health > 0) then
-        -- Sin objetivo: se devuelve la camara normal hasta que haya alguien
-        lockTarget = nil
-        miraObjetivo = nil
-        soltarCamara()
-        ocultarMira()
-        return
-    end
-
-    -- Mi personaje
+    -- Mi personaje: si muero, el lock se desactiva
     local myCharacter = Player.Character
     local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
     local myHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
 
     if not (myRoot and myHumanoid and myHumanoid.Health > 0) then
-        soltarCamara()
-        ocultarMira()
+        miraObjetivo = nil
+        desactivarLock()
+        return
+    end
+
+    -- Objetivo: si muere o se va del juego, el lock se desactiva
+    local objetivoChar = lockTarget and lockTarget.Parent == Players and lockTarget.Character
+    local aim = objetivoChar and getAimPart(objetivoChar)
+    local humanoid = objetivoChar and objetivoChar:FindFirstChildOfClass("Humanoid")
+
+    if not (aim and humanoid and humanoid.Health > 0) then
+        miraObjetivo = nil
+        desactivarLock()
         return
     end
 
