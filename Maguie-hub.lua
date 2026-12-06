@@ -9,8 +9,7 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. LOCK         -> camara y personaje fijos en el jugador que esta enfrente + boton flotante
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5. AUTO BLOCK   -> bloqueo automatico por deteccion de animaciones + rango 0-100
-     6 a 9           -> vacias, listas para nuevas mecanicas
+     5 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
 
@@ -56,12 +55,11 @@ local S_ESP = "ESP"
 local S_OBSERVAR = "OBSERVAR"
 local S_LOCK = "LOCK"
 local S_RENDIMIENTO = "RENDIMIENTO"
-local S_AUTOBLOCK = "AUTO BLOCK"
 local S_INFO = "INFO"
 
 local SECCIONES = {
-    S_ESP, S_OBSERVAR, S_LOCK, S_RENDIMIENTO, S_AUTOBLOCK,
-    "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
+    S_ESP, S_OBSERVAR, S_LOCK, S_RENDIMIENTO,
+    "SECCION 5", "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
     S_INFO,
 }
 
@@ -958,6 +956,8 @@ local LOCK_ALTURA = 0.5    -- altura de la camara sobre mi personaje
 local LOCK_LATERAL = -3.0  -- posicion de MI personaje respecto al centro (negativo = izquierda, positivo = derecha)
 local lockLadoMeta = 1     -- 1 = normal, -1 = lado cambiado (switch "Cambiar lado")
 local lockLadoActual = 1   -- valor animado para que el cambio de lado sea suave
+local lockOpcionPrimera = false     -- switch "Primera persona": la camara del lock se queda en la cabeza
+local lockPrimeraAlActivar = false  -- true si ya estabas en primera persona al activar el lock
 local MIRA_COLOR = Color3.fromRGB(255, 70, 70)
 local LOCK_TRANSPARENCIA_ON = 0.7 -- al presionarlo solo se vuelve mas transparente
 
@@ -1155,6 +1155,26 @@ local function soltarCamara()
     lockCamaraTipo = nil
 end
 
+-- Primera persona
+local lockPersonajeOculto = false
+local lockOcultoAcum = 0
+
+local function ocultarPersonajePropio(character, ocultar)
+    for _, d in ipairs(character:GetDescendants()) do
+        if d:IsA("BasePart") then
+            d.LocalTransparencyModifier = ocultar and 1 or 0
+        end
+    end
+end
+
+local function estaEnPrimeraPersona()
+    local camera = Workspace.CurrentCamera
+    local character = Player.Character
+    local head = character and character:FindFirstChild("Head")
+    if not (camera and head) then return false end
+    return (camera.CFrame.Position - head.Position).Magnitude < 1.5
+end
+
 local lockRayParams = RaycastParams.new()
 lockRayParams.FilterType = Enum.RaycastFilterType.Exclude
 lockRayParams.RespectCanCollide = true
@@ -1173,6 +1193,10 @@ local function soltarPersonaje()
     if humanoid then humanoid.AutoRotate = true end
     soltarCamara()
     ocultarMira()
+    if lockPersonajeOculto then
+        lockPersonajeOculto = false
+        if character then ocultarPersonajePropio(character, false) end
+    end
 end
 
 -- Jugador vivo que esta enfrente: el mas cercano al centro de la pantalla
@@ -1212,6 +1236,7 @@ local function aplicarLock(value)
         lockTarget = getObjetivoEnfrente()
         if lockTarget then
             lockActivo = true
+            lockPrimeraAlActivar = estaEnPrimeraPersona()
         else
             -- Sin jugadores cerca: se regresa el switch a apagado
             lockActivo = false
@@ -1222,6 +1247,7 @@ local function aplicarLock(value)
     else
         lockActivo = false
         lockTarget = nil
+        lockPrimeraAlActivar = false
         soltarPersonaje()
     end
     actualizarBotonLock()
@@ -1280,30 +1306,61 @@ RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.V
     local pivot = myRoot.Position + Vector3.new(0, 1.5, 0)
     local aimPos = aim.Position
 
-    -- Direccion horizontal hacia el objetivo
-    local plano = Vector3.new(aimPos.X - pivot.X, 0, aimPos.Z - pivot.Z)
-    if plano.Magnitude < 0.5 then
-        local look = camera.CFrame.LookVector
-        plano = Vector3.new(look.X, 0, look.Z)
-        if plano.Magnitude < 0.01 then plano = Vector3.new(0, 0, -1) end
+    -- Primera persona: por el switch, o porque ya estabas en primera persona al activar
+    local primera = lockOpcionPrimera or lockPrimeraAlActivar
+    local objetivoCamara
+    local velocidad = 16
+
+    if primera then
+        -- La camara se queda en la cabeza y solo gira hacia el objetivo
+        local cabeza = myCharacter:FindFirstChild("Head")
+        local posCabeza = cabeza and cabeza.Position or pivot
+        local mirada = CFrame.lookAt(posCabeza, aimPos)
+        objetivoCamara = mirada + mirada.LookVector * 0.2
+        velocidad = 30
+
+        -- Si no estabas ya en primera persona, se oculta tu personaje para que no estorbe
+        if not lockPrimeraAlActivar then
+            lockOcultoAcum += dt
+            if not lockPersonajeOculto or lockOcultoAcum > 0.3 then
+                lockOcultoAcum = 0
+                lockPersonajeOculto = true
+                ocultarPersonajePropio(myCharacter, true)
+            end
+        end
+    else
+        if lockPersonajeOculto then
+            lockPersonajeOculto = false
+            ocultarPersonajePropio(myCharacter, false)
+        end
+
+        -- Direccion horizontal hacia el objetivo
+        local plano = Vector3.new(aimPos.X - pivot.X, 0, aimPos.Z - pivot.Z)
+        if plano.Magnitude < 0.5 then
+            local look = camera.CFrame.LookVector
+            plano = Vector3.new(look.X, 0, look.Z)
+            if plano.Magnitude < 0.01 then plano = Vector3.new(0, 0, -1) end
+        end
+        plano = plano.Unit
+
+        -- Camara detras de MI personaje y corrida hacia un lado (sobre el hombro),
+        -- mirando al objetivo: el personaje no tapa el centro de la pantalla
+        local derecha = plano:Cross(Vector3.yAxis)
+        lockLadoActual = lockLadoActual + (lockLadoMeta - lockLadoActual) * (1 - math.exp(-8 * dt))
+        local desplazamiento = -LOCK_LATERAL * lockLadoActual
+        local deseada = pivot - plano * LOCK_DISTANCIA + derecha * desplazamiento + Vector3.new(0, LOCK_ALTURA, 0)
+
+        -- Si hay una pared en medio, la camara se acerca en vez de atravesarla o atascarse
+        lockRayParams.FilterDescendantsInstances = { myCharacter, objetivoChar }
+        local hit = Workspace:Raycast(pivot, deseada - pivot, lockRayParams)
+        if hit then
+            deseada = hit.Position + hit.Normal * 0.5
+        end
+
+        objetivoCamara = CFrame.lookAt(deseada, aimPos)
     end
-    plano = plano.Unit
 
-    -- Camara detras de MI personaje y corrida hacia un lado (sobre el hombro),
-    -- mirando al objetivo: el personaje no tapa el centro de la pantalla
-    local derecha = plano:Cross(Vector3.yAxis)
-    lockLadoActual = lockLadoActual + (lockLadoMeta - lockLadoActual) * (1 - math.exp(-8 * dt))
-    local desplazamiento = -LOCK_LATERAL * lockLadoActual
-    local deseada = pivot - plano * LOCK_DISTANCIA + derecha * desplazamiento + Vector3.new(0, LOCK_ALTURA, 0)
-
-    -- Si hay una pared en medio, la camara se acerca en vez de atravesarla o atascarse
-    lockRayParams.FilterDescendantsInstances = { myCharacter, objetivoChar }
-    local hit = Workspace:Raycast(pivot, deseada - pivot, lockRayParams)
-    if hit then
-        deseada = hit.Position + hit.Normal * 0.5
-    end
-
-    camera.CFrame = camera.CFrame:Lerp(CFrame.lookAt(deseada, aimPos), 1 - math.exp(-16 * dt))
+    camera.CFrame = camera.CFrame:Lerp(objetivoCamara, 1 - math.exp(-velocidad * dt))
 
     -- Mi personaje tambien mira al objetivo, aunque camine en otra direccion
     myHumanoid.AutoRotate = false
@@ -1511,108 +1568,8 @@ local function restaurarRendimiento()
 end
 
 --============================================================
--- AUTO BLOCK: bloquea solo cuando un jugador cercano lanza un ataque
+-- CONTROLES EXTRA: barrita (slider) reutilizable
 --============================================================
-
-local okVIM, VirtualInputManager = pcall(function()
-    return game:GetService("VirtualInputManager")
-end)
-if not okVIM then VirtualInputManager = nil end
-
-local AUTOBLOCK_TECLA = Enum.KeyCode.F   -- tecla de bloqueo del juego
-local AUTOBLOCK_DURACION = 0.45          -- segundos que se mantiene el bloqueo
-local AUTOBLOCK_ESPERA = 0.15            -- pausa entre un bloqueo y el siguiente
-
-local autoBlockActivo = false
-local autoBlockRango = 25                -- 0 a 100 (studs), se cambia con la barrita
-local autoBlockBloqueando = false
-local autoBlockAvisado = false
-local autoBlockVistos = setmetatable({}, { __mode = "k" })
-local autoBlockAcumulado = 0
-
--- Las animaciones de ataque usan prioridad "Action"; caminar, correr, idle y
--- saltar usan prioridades mas bajas, asi que se ignoran.
-local PRIORIDADES_ATAQUE = {
-    [Enum.AnimationPriority.Action] = true,
-    [Enum.AnimationPriority.Action2] = true,
-    [Enum.AnimationPriority.Action3] = true,
-    [Enum.AnimationPriority.Action4] = true,
-}
-
-local function enviarTecla(abajo)
-    if not VirtualInputManager then return false end
-    local ok, err = pcall(function()
-        VirtualInputManager:SendKeyEvent(abajo, AUTOBLOCK_TECLA, false, game)
-    end)
-    if not ok and not autoBlockAvisado then
-        autoBlockAvisado = true
-        warn("[Maguie Hud] Auto block: no se pudo simular la tecla (" .. tostring(err) .. ")")
-    end
-    return ok
-end
-
-local function autoBloquear()
-    if autoBlockBloqueando then return end
-    autoBlockBloqueando = true
-    enviarTecla(true)
-    task.delay(AUTOBLOCK_DURACION, function()
-        enviarTecla(false)
-        task.wait(AUTOBLOCK_ESPERA)
-        autoBlockBloqueando = false
-    end)
-end
-
--- Revisa 20 veces por segundo las animaciones de los jugadores dentro del rango
-connect(RunService.Heartbeat, function(dt)
-    if destroyed or not autoBlockActivo then return end
-
-    autoBlockAcumulado += dt
-    if autoBlockAcumulado < 0.05 then return end
-    autoBlockAcumulado = 0
-
-    local myCharacter = Player.Character
-    local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
-    if not myRoot then return end
-
-    for _, other in ipairs(Players:GetPlayers()) do
-        local character = other ~= Player and other.Character
-        local root = character and character:FindFirstChild("HumanoidRootPart")
-
-        if root then
-            local offset = myRoot.Position - root.Position
-            local distancia = offset.Magnitude
-
-            if distancia <= autoBlockRango then
-                local humanoid = character:FindFirstChildOfClass("Humanoid")
-                local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
-
-                if animator and humanoid.Health > 0 then
-                    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-                        if PRIORIDADES_ATAQUE[track.Priority] then
-                            local anterior = autoBlockVistos[track]
-                            local posicion = track.TimePosition
-                            autoBlockVistos[track] = posicion
-
-                            -- Solo cuando la animacion ACABA de empezar
-                            local nueva = (anterior == nil or posicion < anterior) and posicion < 0.35
-                            if nueva then
-                                -- y el atacante esta mirando hacia mi
-                                local mirandoMe = distancia < 0.1
-                                    or root.CFrame.LookVector:Dot(offset.Unit) > 0.2
-                                if mirandoMe then autoBloquear() end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-end)
-
-local function limpiarAutoBlock()
-    autoBlockActivo = false
-    if autoBlockBloqueando then enviarTecla(false) end
-end
 
 -- Barrita (slider) arrastrable
 local function slider(parent, titulo, minimo, maximo, inicial, callback)
@@ -1864,26 +1821,10 @@ construir(S_RENDIMIENTO, function(p)
 end)
 
 --============================================================
--- SECCION 5: AUTO BLOCK
+-- SECCIONES 5 A 9: vacias, listas para nuevas mecanicas
 --============================================================
 
-construir(S_AUTOBLOCK, function(p)
-    section(p, "AUTO BLOCK")
-
-    toggle(p, "Auto block", false, function(value)
-        autoBlockActivo = value
-    end)
-
-    slider(p, "Rango", 0, 100, autoBlockRango, function(valor)
-        autoBlockRango = valor
-    end)
-end)
-
---============================================================
--- SECCIONES 6 A 9: vacias, listas para nuevas mecanicas
---============================================================
-
-for i = 6, 9 do
+for i = 5, 9 do
     construir("SECCION " .. i, function(p)
         section(p, "SECCION " .. i)
     end)
@@ -1908,6 +1849,10 @@ construir(S_LOCK, function(p)
 
     toggle(p, "Cambiar lado", false, function(value)
         lockLadoMeta = value and -1 or 1
+    end)
+
+    toggle(p, "Primera persona", false, function(value)
+        lockOpcionPrimera = value
     end)
 end)
 
@@ -2047,7 +1992,6 @@ destroyHub = function()
     pcall(function() RunService:UnbindFromRenderStep("MaguieHud_PlayerLock") end)
     pcall(restaurarRendimiento)
     pcall(soltarPersonaje)
-    pcall(limpiarAutoBlock)
 
     for _, connection in ipairs(connections) do
         pcall(function() connection:Disconnect() end)
