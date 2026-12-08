@@ -7,7 +7,7 @@
     SECCIONES (lo relacionado va junto en una sola seccion):
      1. ESP          -> un solo switch: amigos y enemigos, nombres, alcance, colores
      2. OBSERVAR     -> modo espectador + panel flotante
-     3. LOCK         -> camara y personaje fijos en el jugador que esta enfrente + boton flotante
+     3. BOTONES      -> Lock (camara y personaje fijos en el jugador de enfrente) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
      5 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
@@ -53,12 +53,12 @@ local GRAY = Color3.fromRGB(174, 165, 190)
 -- Nombres de las secciones (si cambias uno, cambialo SOLO aqui)
 local S_ESP = "ESP"
 local S_OBSERVAR = "OBSERVAR"
-local S_LOCK = "LOCK"
+local S_BOTONES = "BOTONES"
 local S_RENDIMIENTO = "RENDIMIENTO"
 local S_INFO = "INFO"
 
 local SECCIONES = {
-    S_ESP, S_OBSERVAR, S_LOCK, S_RENDIMIENTO,
+    S_ESP, S_OBSERVAR, S_BOTONES, S_RENDIMIENTO,
     "SECCION 5", "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
     S_INFO,
 }
@@ -1383,6 +1383,139 @@ RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.V
 end)
 
 --============================================================
+-- ULTI BOTON: boton flotante que presiona la letra G
+--============================================================
+
+local ULTI_TECLA = Enum.KeyCode.G
+local ULTI_DURACION = 0.08 -- segundos que la tecla se mantiene presionada
+
+local okVIM, VirtualInputManager = pcall(function()
+    return game:GetService("VirtualInputManager")
+end)
+if not okVIM then VirtualInputManager = nil end
+
+local ultiPosicionBloqueada = false
+local ultiAvisado = false
+
+local function ultiAviso(motivo)
+    if ultiAvisado then return end
+    ultiAvisado = true
+    warn("[Maguie Hud] Ulti boton: no se pudo presionar la tecla (" .. tostring(motivo) .. ")")
+end
+
+local function presionarUlti()
+    if not VirtualInputManager then
+        ultiAviso("VirtualInputManager no esta disponible")
+        return
+    end
+
+    local ok, err = pcall(function()
+        VirtualInputManager:SendKeyEvent(true, ULTI_TECLA, false, game)
+    end)
+    if not ok then
+        ultiAviso(err)
+        return
+    end
+
+    task.delay(ULTI_DURACION, function()
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(false, ULTI_TECLA, false, game)
+        end)
+    end)
+end
+
+-- Boton flotante (mismo estilo que el Lock: gris transparente con anillo interior)
+local ultiHolder = Instance.new("Frame")
+ultiHolder.Name = "UltiHolder"
+ultiHolder.Size = UDim2.fromOffset(90, 90)
+ultiHolder.Position = UDim2.new(0.62, 0, 0.5, 0)
+ultiHolder.BackgroundTransparency = 1
+ultiHolder.ZIndex = 5
+ultiHolder.Parent = Gui
+
+local ultiButton = Instance.new("TextButton")
+ultiButton.Name = "UltiButton"
+ultiButton.Size = UDim2.fromOffset(90, 90)
+ultiButton.Position = UDim2.fromOffset(0, 0)
+ultiButton.BackgroundColor3 = LOCK_OFF
+ultiButton.BackgroundTransparency = LOCK_TRANSPARENCIA
+ultiButton.AutoButtonColor = false
+ultiButton.Text = "ULTI"
+ultiButton.TextColor3 = WHITE
+ultiButton.TextSize = 17
+ultiButton.Font = Enum.Font.GothamBold
+ultiButton.ZIndex = 5
+ultiButton.Parent = ultiHolder
+corner(ultiButton, 45)
+
+local ultiAnillo = Instance.new("Frame")
+ultiAnillo.Name = "Anillo"
+ultiAnillo.AnchorPoint = Vector2.new(0.5, 0.5)
+ultiAnillo.Position = UDim2.fromScale(0.5, 0.5)
+ultiAnillo.Size = UDim2.fromScale(0.9, 0.9)
+ultiAnillo.BackgroundTransparency = 1
+ultiAnillo.Active = false
+ultiAnillo.ZIndex = 5
+ultiAnillo.Parent = ultiButton
+
+local ultiAnilloCorner = Instance.new("UICorner")
+ultiAnilloCorner.CornerRadius = UDim.new(1, 0)
+ultiAnilloCorner.Parent = ultiAnillo
+
+local ultiStroke = Instance.new("UIStroke")
+ultiStroke.Thickness = 2
+ultiStroke.Color = WHITE
+ultiStroke.Transparency = 0.25
+ultiStroke.Parent = ultiAnillo
+
+-- Toque suave: el boton se "hunde" un poco al presionarlo
+local ultiEscala = Instance.new("UIScale")
+ultiEscala.Scale = 1
+ultiEscala.Parent = ultiButton
+
+local function hundirUlti(abajo)
+    TweenService:Create(ultiEscala,
+        TweenInfo.new(abajo and 0.08 or 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Scale = abajo and 0.9 or 1 }):Play()
+end
+
+ultiButton.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        hundirUlti(true)
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        hundirUlti(false)
+    end
+end)
+
+-- Arrastrable con inercia (se puede bloquear desde la seccion BOTONES)
+local estadoUlti = hacerArrastrable(ultiButton, ultiHolder, function()
+    return ultiPosicionBloqueada
+end, { suave = true, umbral = 14 })
+
+ultiButton.Activated:Connect(function()
+    if estadoUlti.movido then return end
+
+    -- Destello: se vuelve mas transparente un instante
+    local bajar = TweenService:Create(ultiButton,
+        TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { BackgroundTransparency = LOCK_TRANSPARENCIA_ON })
+    bajar.Completed:Connect(function()
+        TweenService:Create(ultiButton,
+            TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { BackgroundTransparency = LOCK_TRANSPARENCIA }):Play()
+    end)
+    bajar:Play()
+
+    presionarUlti()
+end)
+
+--============================================================
 -- RENDIMIENTO: opciones para ganar FPS (todas reversibles)
 --============================================================
 
@@ -1831,10 +1964,10 @@ for i = 5, 9 do
 end
 
 --============================================================
--- SECCION 3: LOCK
+-- SECCION 3: BOTONES (Lock y Ulti boton)
 --============================================================
 
-construir(S_LOCK, function(p)
+construir(S_BOTONES, function(p)
     section(p, "LOCK")
 
     setLockSwitch = select(2, toggle(p, "Lock", false, aplicarLock))
@@ -1853,6 +1986,17 @@ construir(S_LOCK, function(p)
 
     toggle(p, "Primera persona", false, function(value)
         lockOpcionPrimera = value
+    end)
+
+    -- Ulti boton
+    section(p, "ULTI BOTÓN")
+
+    toggle(p, "Botón Ulti", true, function(value)
+        ultiHolder.Visible = value
+    end)
+
+    toggle(p, "Mover botón", true, function(value)
+        ultiPosicionBloqueada = not value
     end)
 end)
 
