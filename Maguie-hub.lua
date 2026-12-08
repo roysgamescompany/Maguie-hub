@@ -1431,7 +1431,10 @@ end)
 --============================================================
 
 local ULTI_TECLA = Enum.KeyCode.G
-local ULTI_DURACION = 0.08 -- segundos que la tecla se mantiene presionada
+local ULTI_DURACION = 0.08 -- segundos que la G se mantiene presionada
+local ULTI_TECLA_EXTRA = Enum.KeyCode.R -- "Modo directo": tecla que se mantiene despues de la G
+local ULTI_ESPERA_EXTRA = 1              -- segundos de espera entre la G y la R
+local ULTI_DURACION_EXTRA = 10           -- segundos que se mantiene la R
 
 local okVIM, VirtualInputManager = pcall(function()
     return game:GetService("VirtualInputManager")
@@ -1440,52 +1443,13 @@ if not okVIM then VirtualInputManager = nil end
 
 local ultiPosicionBloqueada = false
 local ultiModoDirecto = false
+local ultiSecuenciaActiva = false
 local ultiAvisado = false
 
 local function ultiAviso(motivo)
     if ultiAvisado then return end
     ultiAvisado = true
     warn("[Maguie Hud] Ulti boton: no se pudo presionar la tecla (" .. tostring(motivo) .. ")")
-end
-
-local function entradaFalsa(estado)
-    return {
-        KeyCode = ULTI_TECLA,
-        UserInputType = Enum.UserInputType.Keyboard,
-        UserInputState = estado,
-        Position = Vector3.new(0, 0, 0),
-        Delta = Vector3.new(0, 0, 0),
-    }
-end
-
--- MODO DIRECTO: llama a los scripts del juego que escuchan la tecla G sin simular
--- teclado, asi Roblox NO cambia a modo teclado y los controles de movil se quedan.
--- Necesita que tu ejecutor tenga getconnections.
-local function ultiDirecto(estado)
-    local obtener = getconnections
-    if type(obtener) ~= "function" then return false end
-
-    local evento = (estado == Enum.UserInputState.Begin) and UserInputService.InputBegan
-        or UserInputService.InputEnded
-
-    local ok, conexiones = pcall(obtener, evento)
-    if not ok or type(conexiones) ~= "table" then return false end
-
-    local entrada = entradaFalsa(estado)
-    local llamadas = 0
-
-    for _, conexion in ipairs(conexiones) do
-        pcall(function()
-            if conexion.Fire then
-                conexion:Fire(entrada, false)
-            elseif conexion.Function then
-                conexion.Function(entrada, false)
-            end
-        end)
-        llamadas += 1
-    end
-
-    return llamadas > 0
 end
 
 -- Despues de simular una tecla, Roblox cree que usas teclado y oculta los controles
@@ -1500,35 +1464,55 @@ local function restaurarModoTactil()
     end)
 end
 
-local function presionarUlti()
-    -- Modo directo (no toca el modo de entrada)
-    if ultiModoDirecto and ultiDirecto(Enum.UserInputState.Begin) then
-        task.delay(ULTI_DURACION, function()
-            ultiDirecto(Enum.UserInputState.End)
-        end)
-        return
-    end
+local function enviarTeclaUlti(tecla, abajo)
+    if not VirtualInputManager then return false end
+    local ok, err = pcall(function()
+        VirtualInputManager:SendKeyEvent(abajo, tecla, false, game)
+    end)
+    if not ok then ultiAviso(err) end
+    return ok
+end
 
-    -- Tecla simulada
+-- Presiona la G. Con "Modo directo": espera 1 segundo y mantiene la R durante 10 segundos.
+-- alTerminar se llama al acabar toda la secuencia.
+local function presionarUlti(alTerminar)
+    if ultiSecuenciaActiva then return end
+
     if not VirtualInputManager then
         ultiAviso("VirtualInputManager no esta disponible")
+        if alTerminar then alTerminar() end
         return
     end
 
-    local ok, err = pcall(function()
-        VirtualInputManager:SendKeyEvent(true, ULTI_TECLA, false, game)
-    end)
-    if not ok then
-        ultiAviso(err)
-        return
-    end
+    ultiSecuenciaActiva = true
+    local conSecuencia = ultiModoDirecto
 
-    task.delay(ULTI_DURACION, function()
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(false, ULTI_TECLA, false, game)
-        end)
+    task.spawn(function()
+        -- 1) La G
+        if enviarTeclaUlti(ULTI_TECLA, true) then
+            task.wait(ULTI_DURACION)
+            enviarTeclaUlti(ULTI_TECLA, false)
+
+            -- 2) Modo directo: 1 segundo de espera y luego la R mantenida 10 segundos
+            if conSecuencia and not destroyed then
+                task.wait(ULTI_ESPERA_EXTRA)
+
+                if not destroyed and enviarTeclaUlti(ULTI_TECLA_EXTRA, true) then
+                    local transcurrido = 0
+                    while transcurrido < ULTI_DURACION_EXTRA and not destroyed do
+                        transcurrido += task.wait(0.1)
+                    end
+                    enviarTeclaUlti(ULTI_TECLA_EXTRA, false)
+                end
+            end
+        end
+
+        -- Devuelve el modo tactil (joystick y botones de movil)
         task.wait(0.05)
         restaurarModoTactil()
+
+        ultiSecuenciaActiva = false
+        if alTerminar then alTerminar() end
     end)
 end
 
@@ -1602,18 +1586,18 @@ connect(UserInputService.InputEnded, function(input)
 end)
 
 local function tocarUlti()
-    -- Destello: se vuelve mas transparente un instante
-    local bajar = TweenService:Create(ultiButton,
+    if ultiSecuenciaActiva then return end
+
+    -- Mientras corre la secuencia, el boton se ve mas transparente
+    TweenService:Create(ultiButton,
         TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-        { BackgroundTransparency = LOCK_TRANSPARENCIA_ON })
-    bajar.Completed:Connect(function()
+        { BackgroundTransparency = LOCK_TRANSPARENCIA_ON }):Play()
+
+    presionarUlti(function()
         TweenService:Create(ultiButton,
-            TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
             { BackgroundTransparency = LOCK_TRANSPARENCIA }):Play()
     end)
-    bajar:Play()
-
-    presionarUlti()
 end
 
 -- Arrastrable con inercia (se puede bloquear desde la seccion BOTONES)
