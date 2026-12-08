@@ -137,14 +137,23 @@ local function hacerArrastrable(handle, objetivo, estaBloqueado, opciones)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             estado.movido = false
-            if estaBloqueado and estaBloqueado() then return end
-            arrastrando = true
-            inicio = input.Position
-            posInicial = objetivo.Position
-            metaX, metaY = posInicial.X.Offset, posInicial.Y.Offset
+
+            -- Con la posicion bloqueada no se arrastra, pero el toque SI funciona
+            local bloqueado = estaBloqueado and estaBloqueado()
+            if not bloqueado then
+                arrastrando = true
+                inicio = input.Position
+                posInicial = objetivo.Position
+                metaX, metaY = posInicial.X.Offset, posInicial.Y.Offset
+            end
+
             input.Changed:Connect(function()
                 if input.UserInputState == Enum.UserInputState.End then
                     arrastrando = false
+                    -- Toque corto (sin arrastre): se ejecuta la accion del boton
+                    if opciones.alTocar and not estado.movido then
+                        opciones.alTocar()
+                    end
                 end
             end)
         end
@@ -958,6 +967,8 @@ local lockLadoMeta = 1     -- 1 = normal, -1 = lado cambiado (switch "Cambiar la
 local lockLadoActual = 1   -- valor animado para que el cambio de lado sea suave
 local lockOpcionPrimera = false     -- switch "Primera persona": la camara del lock se queda en la cabeza
 local lockPrimeraAlActivar = false  -- true si ya estabas en primera persona al activar el lock
+local lockErrorLabel = nil          -- texto de error visible en la seccion BOTONES
+local lockErrorAvisado = false
 local MIRA_COLOR = Color3.fromRGB(255, 70, 70)
 local LOCK_TRANSPARENCIA_ON = 0.7 -- al presionarlo solo se vuelve mas transparente
 
@@ -1036,9 +1047,13 @@ connect(UserInputService.InputEnded, function(input)
     end
 end)
 
+local alternarLock -- se define mas abajo
+
 local estadoLockHolder = hacerArrastrable(lockButton, lockHolder, function()
     return posicionBloqueada
-end, { suave = true, umbral = 14 })
+end, { suave = true, umbral = 14, alTocar = function()
+    if alternarLock then alternarLock() end
+end })
 
 local function actualizarBotonLock()
     local presionado = lockActivo
@@ -1199,16 +1214,16 @@ local function soltarPersonaje()
     end
 end
 
--- Jugador vivo que esta enfrente: el mas cercano al centro de la pantalla
+-- Jugador vivo que esta mas enfrente de la camara (el que mejor alinea con tu vista)
 local function getObjetivoEnfrente()
     local camera = Workspace.CurrentCamera
     if not camera then return nil end
 
-    local viewport = camera.ViewportSize
-    local centro = Vector2.new(viewport.X / 2, viewport.Y / 2)
+    local origen = camera.CFrame.Position
+    local mirada = camera.CFrame.LookVector
 
     local mejor = nil
-    local mejorDistancia = math.huge
+    local mejorAlineacion = -math.huge
 
     for _, other in ipairs(Players:GetPlayers()) do
         if other ~= Player and other.Character then
@@ -1216,11 +1231,11 @@ local function getObjetivoEnfrente()
             local humanoid = other.Character:FindFirstChildOfClass("Humanoid")
 
             if aim and humanoid and humanoid.Health > 0 then
-                local punto, enPantalla = camera:WorldToViewportPoint(aim.Position)
-                if enPantalla then
-                    local d = (Vector2.new(punto.X, punto.Y) - centro).Magnitude
-                    if d < mejorDistancia then
-                        mejorDistancia = d
+                local direccion = aim.Position - origen
+                if direccion.Magnitude > 0.1 then
+                    local alineacion = mirada:Dot(direccion.Unit)
+                    if alineacion > mejorAlineacion then
+                        mejorAlineacion = alineacion
                         mejor = other
                     end
                 end
@@ -1231,15 +1246,30 @@ local function getObjetivoEnfrente()
     return mejor
 end
 
+-- Sacudida del boton: avisa que no hay a quien marcar
+local function sacudirLock()
+    task.spawn(function()
+        for _, dx in ipairs({ 8, -8, 5, -5, 0 }) do
+            TweenService:Create(lockButton, TweenInfo.new(0.05), {
+                Position = UDim2.fromOffset(dx, 0),
+            }):Play()
+            task.wait(0.05)
+        end
+    end)
+end
+
 local function aplicarLock(value)
     if value then
         lockTarget = getObjetivoEnfrente()
         if lockTarget then
             lockActivo = true
+            lockErrorAvisado = false
             lockPrimeraAlActivar = estaEnPrimeraPersona()
         else
-            -- Sin jugadores cerca: se regresa el switch a apagado
+            -- Sin jugadores: se regresa el switch a apagado y el boton se sacude
             lockActivo = false
+            warn("[Maguie Hud] Lock: no hay jugadores para marcar")
+            sacudirLock()
             if setLockSwitch then
                 task.defer(function() setLockSwitch(false) end)
             end
@@ -1262,18 +1292,17 @@ local function desactivarLock()
     end
 end
 
-lockButton.Activated:Connect(function()
-    if estadoLockHolder.movido then return end
+alternarLock = function()
     if setLockSwitch then
         setLockSwitch(not lockActivo)
     else
         aplicarLock(not lockActivo)
     end
-end)
+end
 
 local miraObjetivo = nil
 
-RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.Value + 1, function(dt)
+local function actualizarLock(dt)
     if destroyed or not lockActivo then return end
 
     local camera = Workspace.CurrentCamera
@@ -1380,6 +1409,21 @@ RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.V
     end
     ajustarMira(camera, objetivoChar, aim)
     mira.Enabled = true
+end
+
+RunService:BindToRenderStep("MaguieHud_PlayerLock", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    local ok, err = pcall(actualizarLock, dt)
+    if not ok then
+        if not lockErrorAvisado then
+            lockErrorAvisado = true
+            warn("[Maguie Hud] Error en el Lock: " .. tostring(err))
+            if lockErrorLabel then
+                lockErrorLabel.Text = "Error Lock: " .. tostring(err)
+                lockErrorLabel.Visible = true
+            end
+        end
+        pcall(desactivarLock)
+    end
 end)
 
 --============================================================
@@ -1395,6 +1439,7 @@ end)
 if not okVIM then VirtualInputManager = nil end
 
 local ultiPosicionBloqueada = false
+local ultiModoDirecto = false
 local ultiAvisado = false
 
 local function ultiAviso(motivo)
@@ -1403,7 +1448,68 @@ local function ultiAviso(motivo)
     warn("[Maguie Hud] Ulti boton: no se pudo presionar la tecla (" .. tostring(motivo) .. ")")
 end
 
+local function entradaFalsa(estado)
+    return {
+        KeyCode = ULTI_TECLA,
+        UserInputType = Enum.UserInputType.Keyboard,
+        UserInputState = estado,
+        Position = Vector3.new(0, 0, 0),
+        Delta = Vector3.new(0, 0, 0),
+    }
+end
+
+-- MODO DIRECTO: llama a los scripts del juego que escuchan la tecla G sin simular
+-- teclado, asi Roblox NO cambia a modo teclado y los controles de movil se quedan.
+-- Necesita que tu ejecutor tenga getconnections.
+local function ultiDirecto(estado)
+    local obtener = getconnections
+    if type(obtener) ~= "function" then return false end
+
+    local evento = (estado == Enum.UserInputState.Begin) and UserInputService.InputBegan
+        or UserInputService.InputEnded
+
+    local ok, conexiones = pcall(obtener, evento)
+    if not ok or type(conexiones) ~= "table" then return false end
+
+    local entrada = entradaFalsa(estado)
+    local llamadas = 0
+
+    for _, conexion in ipairs(conexiones) do
+        pcall(function()
+            if conexion.Fire then
+                conexion:Fire(entrada, false)
+            elseif conexion.Function then
+                conexion.Function(entrada, false)
+            end
+        end)
+        llamadas += 1
+    end
+
+    return llamadas > 0
+end
+
+-- Despues de simular una tecla, Roblox cree que usas teclado y oculta los controles
+-- tactiles. Un toque virtual en una esquina vacia le devuelve el modo tactil.
+local function restaurarModoTactil()
+    if not VirtualInputManager then return end
+    local camera = Workspace.CurrentCamera
+    local ancho = camera and camera.ViewportSize.X or 800
+    pcall(function()
+        VirtualInputManager:SendTouchEvent(77, 0, ancho - 3, 3)
+        VirtualInputManager:SendTouchEvent(77, 2, ancho - 3, 3)
+    end)
+end
+
 local function presionarUlti()
+    -- Modo directo (no toca el modo de entrada)
+    if ultiModoDirecto and ultiDirecto(Enum.UserInputState.Begin) then
+        task.delay(ULTI_DURACION, function()
+            ultiDirecto(Enum.UserInputState.End)
+        end)
+        return
+    end
+
+    -- Tecla simulada
     if not VirtualInputManager then
         ultiAviso("VirtualInputManager no esta disponible")
         return
@@ -1421,6 +1527,8 @@ local function presionarUlti()
         pcall(function()
             VirtualInputManager:SendKeyEvent(false, ULTI_TECLA, false, game)
         end)
+        task.wait(0.05)
+        restaurarModoTactil()
     end)
 end
 
@@ -1493,14 +1601,7 @@ connect(UserInputService.InputEnded, function(input)
     end
 end)
 
--- Arrastrable con inercia (se puede bloquear desde la seccion BOTONES)
-local estadoUlti = hacerArrastrable(ultiButton, ultiHolder, function()
-    return ultiPosicionBloqueada
-end, { suave = true, umbral = 14 })
-
-ultiButton.Activated:Connect(function()
-    if estadoUlti.movido then return end
-
+local function tocarUlti()
     -- Destello: se vuelve mas transparente un instante
     local bajar = TweenService:Create(ultiButton,
         TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
@@ -1513,7 +1614,12 @@ ultiButton.Activated:Connect(function()
     bajar:Play()
 
     presionarUlti()
-end)
+end
+
+-- Arrastrable con inercia (se puede bloquear desde la seccion BOTONES)
+hacerArrastrable(ultiButton, ultiHolder, function()
+    return ultiPosicionBloqueada
+end, { suave = true, umbral = 14, alTocar = tocarUlti })
 
 --============================================================
 -- RENDIMIENTO: opciones para ganar FPS (todas reversibles)
@@ -1988,6 +2094,13 @@ construir(S_BOTONES, function(p)
         lockOpcionPrimera = value
     end)
 
+    -- Si el Lock falla, aqui aparece el error (oculto mientras todo va bien)
+    lockErrorLabel = texto(p, "", Color3.fromRGB(255, 110, 110))
+    lockErrorLabel.Size = UDim2.new(1, -5, 0, 54)
+    lockErrorLabel.TextWrapped = true
+    lockErrorLabel.TextYAlignment = Enum.TextYAlignment.Top
+    lockErrorLabel.Visible = false
+
     -- Ulti boton
     section(p, "ULTI BOTÓN")
 
@@ -1997,6 +2110,10 @@ construir(S_BOTONES, function(p)
 
     toggle(p, "Mover botón", true, function(value)
         ultiPosicionBloqueada = not value
+    end)
+
+    toggle(p, "Modo directo", false, function(value)
+        ultiModoDirecto = value
     end)
 end)
 
