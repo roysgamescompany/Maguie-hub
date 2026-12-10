@@ -7,7 +7,7 @@
     SECCIONES (lo relacionado va junto en una sola seccion):
      1. ESP          -> un solo switch: amigos y enemigos, nombres, alcance, colores
      2. OBSERVAR     -> modo espectador + panel flotante
-     3. BOTONES      -> Lock (camara y personaje fijos en el jugador de enfrente) + Ulti boton (presiona la G)
+     3. BOTONES      -> Auto Lock (objetivo automatico dentro de un rango, camara y cuerpo hacia el) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
      5 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
@@ -18,6 +18,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local TweenService = game:GetService("TweenService")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local Player = Players.LocalPlayer
 local PlayerGui = Player:WaitForChild("PlayerGui")
@@ -26,6 +27,8 @@ local PlayerGui = Player:WaitForChild("PlayerGui")
 if _G.MaguieHud_Destroy then pcall(_G.MaguieHud_Destroy) end
 local old = PlayerGui:FindFirstChild("MaguieHud")
 if old then old:Destroy() end
+local oldLoading = PlayerGui:FindFirstChild("MaguieHudLoading")
+if oldLoading then oldLoading:Destroy() end
 
 --============================================================
 -- CONFIG
@@ -191,6 +194,134 @@ local function hacerArrastrable(handle, objetivo, estaBloqueado, opciones)
     end
 
     return estado
+end
+
+--============================================================
+-- PANTALLA DE CARGA (barra, nombre del panel y nombre del juego)
+--============================================================
+
+local loadingGui, terminarCarga
+
+do
+local LOADING_DURACION = 3 -- segundos que tarda la barra en llegar al 100%
+
+loadingGui = Instance.new("ScreenGui")
+loadingGui.Name = "MaguieHudLoading"
+loadingGui.ResetOnSpawn = false
+loadingGui.IgnoreGuiInset = true
+loadingGui.DisplayOrder = 1000
+loadingGui.Parent = PlayerGui
+
+-- CanvasGroup: permite desvanecer toda la pantalla de una sola vez
+local loadingFondo = Instance.new("CanvasGroup")
+loadingFondo.Name = "Fondo"
+loadingFondo.Size = UDim2.fromScale(1, 1)
+loadingFondo.BackgroundColor3 = Color3.fromRGB(8, 8, 10)
+loadingFondo.BorderSizePixel = 0
+loadingFondo.Active = true
+loadingFondo.GroupTransparency = 1
+loadingFondo.Parent = loadingGui
+
+local loadingContenido = Instance.new("Frame")
+loadingContenido.AnchorPoint = Vector2.new(0.5, 0.5)
+loadingContenido.Position = UDim2.fromScale(0.5, 0.5)
+loadingContenido.Size = UDim2.fromOffset(420, 160)
+loadingContenido.BackgroundTransparency = 1
+loadingContenido.Parent = loadingFondo
+
+local loadingTitulo = label(loadingContenido, "Maguie Hud", UDim2.new(1, 0, 0, 50), UDim2.fromOffset(0, 0), WHITE)
+loadingTitulo.Font = Enum.Font.GothamBlack
+loadingTitulo.TextSize = 40
+loadingTitulo.TextXAlignment = Enum.TextXAlignment.Center
+
+local loadingJuego = label(loadingContenido, "", UDim2.new(1, 0, 0, 24), UDim2.fromOffset(0, 54), GRAY)
+loadingJuego.Font = Enum.Font.GothamBold
+loadingJuego.TextSize = 16
+loadingJuego.TextXAlignment = Enum.TextXAlignment.Center
+loadingJuego.TextTruncate = Enum.TextTruncate.AtEnd
+
+local loadingPista = Instance.new("Frame")
+loadingPista.Position = UDim2.fromOffset(0, 104)
+loadingPista.Size = UDim2.new(1, 0, 0, 10)
+loadingPista.BackgroundColor3 = Color3.fromRGB(32, 30, 38)
+loadingPista.BorderSizePixel = 0
+loadingPista.Parent = loadingContenido
+corner(loadingPista, 5)
+
+local loadingRelleno = Instance.new("Frame")
+loadingRelleno.Size = UDim2.new(0, 0, 1, 0)
+loadingRelleno.BackgroundColor3 = ACCENT
+loadingRelleno.BorderSizePixel = 0
+loadingRelleno.Parent = loadingPista
+corner(loadingRelleno, 5)
+
+local loadingPorcentaje = label(loadingContenido, "0%", UDim2.new(1, 0, 0, 20), UDim2.fromOffset(0, 122), ACCENT)
+loadingPorcentaje.Font = Enum.Font.GothamBold
+loadingPorcentaje.TextSize = 13
+loadingPorcentaje.TextXAlignment = Enum.TextXAlignment.Center
+
+local loadingCompleta = false
+
+-- Aparece suavemente y la barra empieza a llenarse
+TweenService:Create(loadingFondo, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+    GroupTransparency = 0,
+}):Play()
+
+local loadingBarra = TweenService:Create(loadingRelleno,
+    TweenInfo.new(LOADING_DURACION, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut),
+    { Size = UDim2.new(1, 0, 1, 0) })
+loadingBarra.Completed:Connect(function()
+    loadingCompleta = true
+end)
+loadingBarra:Play()
+
+-- Porcentaje
+task.spawn(function()
+    while not loadingCompleta and not destroyed and loadingGui.Parent do
+        loadingPorcentaje.Text = math.floor(loadingRelleno.Size.X.Scale * 100 + 0.5) .. "%"
+        task.wait()
+    end
+    loadingPorcentaje.Text = "100%"
+end)
+
+-- Nombre del juego
+task.spawn(function()
+    local nombre
+    local ok, info = pcall(function()
+        return MarketplaceService:GetProductInfo(game.PlaceId)
+    end)
+    if ok and type(info) == "table" and info.Name and info.Name ~= "" then
+        nombre = info.Name
+    end
+    if not nombre then nombre = game.Name end
+    if loadingJuego and loadingJuego.Parent then
+        loadingJuego.Text = nombre
+    end
+end)
+
+-- Cuando la barra llega al 100% se desvanece y se abre el panel
+terminarCarga = function(alTerminar)
+    task.spawn(function()
+        while not loadingCompleta and not destroyed do
+            task.wait(0.05)
+        end
+        if destroyed then return end
+
+        task.wait(0.3)
+        TweenService:Create(loadingFondo, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            GroupTransparency = 1,
+        }):Play()
+        task.wait(0.5)
+
+        loadingGui:Destroy()
+        if destroyed then return end
+        if alTerminar then alTerminar() end
+    end)
+end
+
+-- Deja que se dibuje el primer cuadro antes de construir el resto del panel
+task.wait(0.1)
+
 end
 
 --============================================================
@@ -969,6 +1100,9 @@ local lockOpcionPrimera = false     -- switch "Primera persona": la camara del l
 local lockPrimeraAlActivar = false  -- true si ya estabas en primera persona al activar el lock
 local lockErrorLabel = nil          -- texto de error visible en la seccion BOTONES
 local lockErrorAvisado = false
+local lockRango = 60             -- rango de busqueda del Auto Lock (studs), se cambia con la barrita
+local lockAutoBuscar = true      -- true: busca otro objetivo solo; false: se desactiva al morir el objetivo
+local lockBusqueda = 0           -- temporizador entre busquedas de objetivo
 local MIRA_COLOR = Color3.fromRGB(255, 70, 70)
 local LOCK_TRANSPARENCIA_ON = 0.7 -- al presionarlo solo se vuelve mas transparente
 
@@ -1149,25 +1283,65 @@ local function ocultarMira()
     mira.Adornee = nil
 end
 
--- Control de la camara (Scriptable mientras el lock tenga objetivo)
+-- Control de la camara (Scriptable mientras el lock tenga objetivo).
+-- Solo se toca la camara y el giro del personaje: NO se cambia el dispositivo de
+-- entrada, asi que el joystick y los botones tactiles nunca desaparecen.
 local lockCamaraTomada = false
-local lockCamaraTipo
+local lockCamaraTipo = nil   -- tipo original de camara (se conserva hasta devolverlo)
+local lockCamaraTween = nil
 
 local function tomarCamara(camera)
     if lockCamaraTomada then return end
-    lockCamaraTipo = camera.CameraType
+    if lockCamaraTween then
+        lockCamaraTween:Cancel()
+        lockCamaraTween = nil
+    end
+    if lockCamaraTipo == nil then lockCamaraTipo = camera.CameraType end
     camera.CameraType = Enum.CameraType.Scriptable
     lockCamaraTomada = true
 end
 
-local function soltarCamara()
+local function devolverCamara(camera)
+    camera.CameraType = lockCamaraTipo or Enum.CameraType.Custom
+    lockCamaraTipo = nil
+end
+
+-- suave = true: la camara se desliza hasta quedar detras del personaje antes de
+-- devolverle el control a la camara normal (sin saltos bruscos)
+local function soltarCamara(suave)
     if not lockCamaraTomada then return end
     lockCamaraTomada = false
+
     local camera = Workspace.CurrentCamera
-    if camera then
-        camera.CameraType = lockCamaraTipo or Enum.CameraType.Custom
+    if not camera then
+        lockCamaraTipo = nil
+        return
     end
-    lockCamaraTipo = nil
+
+    local character = Player.Character
+    local head = character and character:FindFirstChild("Head")
+
+    if suave and head and not destroyed then
+        local desde = camera.CFrame
+        local distancia = (desde.Position - head.Position).Magnitude
+        if distancia > 1.5 then
+            local mirada = desde.LookVector
+            local hasta = CFrame.lookAt(head.Position - mirada * math.min(distancia, 14), head.Position)
+            local tween = TweenService:Create(camera,
+                TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = hasta })
+            lockCamaraTween = tween
+            tween.Completed:Connect(function(estado)
+                if estado == Enum.PlaybackState.Completed and not lockCamaraTomada then
+                    lockCamaraTween = nil
+                    devolverCamara(camera)
+                end
+            end)
+            tween:Play()
+            return
+        end
+    end
+
+    devolverCamara(camera)
 end
 
 -- Primera persona
@@ -1202,11 +1376,11 @@ local function getAimPart(character)
 end
 
 -- Al soltar el lock: personaje, camara y mira vuelven a la normalidad
-local function soltarPersonaje()
+local function soltarPersonaje(suave)
     local character = Player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     if humanoid then humanoid.AutoRotate = true end
-    soltarCamara()
+    soltarCamara(suave)
     ocultarMira()
     if lockPersonajeOculto then
         lockPersonajeOculto = false
@@ -1214,16 +1388,19 @@ local function soltarPersonaje()
     end
 end
 
--- Jugador vivo que esta mas enfrente de la camara (el que mejor alinea con tu vista)
+-- Auto Lock: elige al jugador vivo DENTRO DEL RANGO que mejor alinee con tu camara,
+-- como el bloqueo de objetivo de las consolas (prioriza al que esta enfrente y cerca)
 local function getObjetivoEnfrente()
     local camera = Workspace.CurrentCamera
-    if not camera then return nil end
+    local myCharacter = Player.Character
+    local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
+    if not (camera and myRoot) then return nil end
 
     local origen = camera.CFrame.Position
     local mirada = camera.CFrame.LookVector
 
     local mejor = nil
-    local mejorAlineacion = -math.huge
+    local mejorPuntaje = -math.huge
 
     for _, other in ipairs(Players:GetPlayers()) do
         if other ~= Player and other.Character then
@@ -1231,12 +1408,18 @@ local function getObjetivoEnfrente()
             local humanoid = other.Character:FindFirstChildOfClass("Humanoid")
 
             if aim and humanoid and humanoid.Health > 0 then
-                local direccion = aim.Position - origen
-                if direccion.Magnitude > 0.1 then
-                    local alineacion = mirada:Dot(direccion.Unit)
-                    if alineacion > mejorAlineacion then
-                        mejorAlineacion = alineacion
-                        mejor = other
+                local distancia = (aim.Position - myRoot.Position).Magnitude
+
+                if distancia <= lockRango then
+                    local direccion = aim.Position - origen
+                    if direccion.Magnitude > 0.1 then
+                        local alineacion = mirada:Dot(direccion.Unit)
+                        -- Pesa mas estar enfrente; entre dos parecidos gana el mas cercano
+                        local puntaje = alineacion - (distancia / math.max(lockRango, 1)) * 0.25
+                        if puntaje > mejorPuntaje then
+                            mejorPuntaje = puntaje
+                            mejor = other
+                        end
                     end
                 end
             end
@@ -1261,8 +1444,9 @@ end
 local function aplicarLock(value)
     if value then
         lockTarget = getObjetivoEnfrente()
-        if lockTarget then
+        if lockTarget or lockAutoBuscar then
             lockActivo = true
+            lockBusqueda = 0
             lockErrorAvisado = false
             lockPrimeraAlActivar = estaEnPrimeraPersona()
         else
@@ -1278,7 +1462,7 @@ local function aplicarLock(value)
         lockActivo = false
         lockTarget = nil
         lockPrimeraAlActivar = false
-        soltarPersonaje()
+        soltarPersonaje(true)
     end
     actualizarBotonLock()
 end
@@ -1300,7 +1484,29 @@ alternarLock = function()
     end
 end
 
+-- Consolas: R3 activa / desactiva el Auto Lock (solo lee el boton, no cambia el modo de entrada)
+connect(UserInputService.InputBegan, function(input, procesado)
+    if procesado then return end
+    if input.KeyCode == Enum.KeyCode.ButtonR3 then
+        alternarLock()
+    end
+end)
+
 local miraObjetivo = nil
+
+-- Objetivo valido: sigue en el juego, vivo y dentro del rango (con margen para evitar parpadeos)
+local function datosObjetivo(plr, myRoot)
+    if not plr or plr.Parent ~= Players then return nil end
+
+    local character = plr.Character
+    local aim = character and getAimPart(character)
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not (aim and humanoid and humanoid.Health > 0) then return nil end
+
+    if (aim.Position - myRoot.Position).Magnitude > lockRango * 1.15 then return nil end
+
+    return character, aim, humanoid
+end
 
 local function actualizarLock(dt)
     if destroyed or not lockActivo then return end
@@ -1308,26 +1514,48 @@ local function actualizarLock(dt)
     local camera = Workspace.CurrentCamera
     if not camera then return end
 
-    -- Mi personaje: si muero, el lock se desactiva
+    -- Mi personaje
     local myCharacter = Player.Character
     local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
     local myHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
 
     if not (myRoot and myHumanoid and myHumanoid.Health > 0) then
         miraObjetivo = nil
-        desactivarLock()
+        lockTarget = nil
+        if lockAutoBuscar then
+            -- Pausa mientras reapareces; el Auto Lock sigue encendido
+            soltarPersonaje()
+        else
+            desactivarLock()
+        end
         return
     end
 
-    -- Objetivo: si muere o se va del juego, el lock se desactiva
-    local objetivoChar = lockTarget and lockTarget.Parent == Players and lockTarget.Character
-    local aim = objetivoChar and getAimPart(objetivoChar)
-    local humanoid = objetivoChar and objetivoChar:FindFirstChildOfClass("Humanoid")
+    -- Objetivo actual (vivo, en el juego y dentro del rango)
+    local objetivoChar, aim, humanoid = datosObjetivo(lockTarget, myRoot)
 
-    if not (aim and humanoid and humanoid.Health > 0) then
+    if not aim then
+        lockTarget = nil
         miraObjetivo = nil
-        desactivarLock()
-        return
+
+        if not lockAutoBuscar then
+            desactivarLock()
+            return
+        end
+
+        -- Auto buscar: elige otro objetivo valido (5 veces por segundo)
+        lockBusqueda += dt
+        if lockBusqueda >= 0.2 then
+            lockBusqueda = 0
+            lockTarget = getObjetivoEnfrente()
+        end
+
+        objetivoChar, aim, humanoid = datosObjetivo(lockTarget, myRoot)
+        if not aim then
+            -- Sin objetivo: camara y personaje normales hasta que aparezca alguien
+            soltarPersonaje(true)
+            return
+        end
     end
 
     tomarCamara(camera)
@@ -1430,6 +1658,9 @@ end)
 -- ULTI BOTON: boton flotante que presiona la letra G
 --============================================================
 
+local ultiHolder, ultiPosicionBloqueada, ultiModoDirecto
+
+do
 local ULTI_TECLA = Enum.KeyCode.G
 local ULTI_DURACION = 0.08 -- segundos que la G se mantiene presionada
 local ULTI_TECLA_EXTRA = Enum.KeyCode.R -- "Modo directo": tecla que se mantiene despues de la G
@@ -1441,8 +1672,8 @@ local okVIM, VirtualInputManager = pcall(function()
 end)
 if not okVIM then VirtualInputManager = nil end
 
-local ultiPosicionBloqueada = false
-local ultiModoDirecto = false
+ultiPosicionBloqueada = false
+ultiModoDirecto = false
 local ultiSecuenciaActiva = false
 local ultiAvisado = false
 
@@ -1517,7 +1748,7 @@ local function presionarUlti(alTerminar)
 end
 
 -- Boton flotante (mismo estilo que el Lock: gris transparente con anillo interior)
-local ultiHolder = Instance.new("Frame")
+ultiHolder = Instance.new("Frame")
 ultiHolder.Name = "UltiHolder"
 ultiHolder.Size = UDim2.fromOffset(90, 90)
 ultiHolder.Position = UDim2.new(0.62, 0, 0.5, 0)
@@ -1605,10 +1836,15 @@ hacerArrastrable(ultiButton, ultiHolder, function()
     return ultiPosicionBloqueada
 end, { suave = true, umbral = 14, alTocar = tocarUlti })
 
+end
+
 --============================================================
 -- RENDIMIENTO: opciones para ganar FPS (todas reversibles)
 --============================================================
 
+local opcionesRendimiento, restaurarRendimiento
+
+do
 local Lighting = game:GetService("Lighting")
 
 -- Crea un optimizador: recorre `raiz`, aplica un cambio a todo lo que cumpla
@@ -1772,7 +2008,7 @@ local function setTerrenoSimple(value)
 end
 
 -- Lista de opciones (nombre + funcion que recibe true / false)
-local opcionesRendimiento = {
+opcionesRendimiento = {
     { nombre = "Gráficos mínimos", fn = setGraficosMinimos },
     { nombre = "Sin sombras", fn = setSinSombras },
     { nombre = "Sin efectos de luz", fn = optEfectos },
@@ -1784,10 +2020,12 @@ local opcionesRendimiento = {
     { nombre = "Terreno y agua simples", fn = setTerrenoSimple },
 }
 
-local function restaurarRendimiento()
+restaurarRendimiento = function()
     for _, op in ipairs(opcionesRendimiento) do
         pcall(op.fn, false)
     end
+end
+
 end
 
 --============================================================
@@ -2058,7 +2296,7 @@ end
 --============================================================
 
 construir(S_BOTONES, function(p)
-    section(p, "LOCK")
+    section(p, "AUTO LOCK")
 
     setLockSwitch = select(2, toggle(p, "Lock", false, aplicarLock))
 
@@ -2076,6 +2314,14 @@ construir(S_BOTONES, function(p)
 
     toggle(p, "Primera persona", false, function(value)
         lockOpcionPrimera = value
+    end)
+
+    toggle(p, "Auto buscar", true, function(value)
+        lockAutoBuscar = value
+    end)
+
+    slider(p, "Rango", 10, 150, lockRango, function(valor)
+        lockRango = valor
     end)
 
     -- Si el Lock falla, aqui aparece el error (oculto mientras todo va bien)
@@ -2234,6 +2480,10 @@ destroyHub = function()
     if destroyed then return end
     destroyed = true
 
+    pcall(function()
+        if loadingGui then loadingGui:Destroy() end
+    end)
+
     pcall(function() RunService:UnbindFromRenderStep("MaguieHud_PlayerLock") end)
     pcall(restaurarRendimiento)
     pcall(soltarPersonaje)
@@ -2263,9 +2513,11 @@ _G.MaguieHud_Destroy = destroyHub
 
 mostrar(S_ESP, false)
 
--- Animacion de apertura
+-- El panel se abre con su animacion cuando termina la pantalla de carga
 escala.Scale = 0.05
-alternarPanel(true)
+terminarCarga(function()
+    alternarPanel(true)
+end)
 
 print("======================================")
 print("       MAGUIE HUD | Roysgames company")
