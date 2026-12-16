@@ -9,7 +9,8 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. BOTONES      -> Auto Lock (objetivo automatico dentro de un rango, camara y cuerpo hacia el) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5 a 9           -> vacias, listas para nuevas mecanicas
+     5. AUTOCOMBATE  -> IA de combate sencilla contra NPC (seguir, girar y atacar)
+     6 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
 
@@ -58,11 +59,12 @@ local S_ESP = "ESP"
 local S_OBSERVAR = "OBSERVAR"
 local S_BOTONES = "BOTONES"
 local S_RENDIMIENTO = "RENDIMIENTO"
+local S_AUTOCOMBATE = "AUTOCOMBATE"
 local S_INFO = "INFO"
 
 local SECCIONES = {
-    S_ESP, S_OBSERVAR, S_BOTONES, S_RENDIMIENTO,
-    "SECCION 5", "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
+    S_ESP, S_OBSERVAR, S_BOTONES, S_RENDIMIENTO, S_AUTOCOMBATE,
+    "SECCION 6", "SECCION 7", "SECCION 8", "SECCION 9",
     S_INFO,
 }
 
@@ -1658,7 +1660,7 @@ end)
 -- ULTI BOTON: boton flotante que presiona la letra G
 --============================================================
 
-local ultiHolder, ultiPosicionBloqueada, ultiModoDirecto
+local ultiHolder, ultiPosicionBloqueada, ultiModoDirecto, VirtualInputManager, restaurarModoTactil
 
 do
 local ULTI_TECLA = Enum.KeyCode.G
@@ -1667,7 +1669,8 @@ local ULTI_TECLA_EXTRA = Enum.KeyCode.R -- "Modo directo": tecla que se mantiene
 local ULTI_ESPERA_EXTRA = 1              -- segundos de espera entre la G y la R
 local ULTI_DURACION_EXTRA = 10           -- segundos que se mantiene la R
 
-local okVIM, VirtualInputManager = pcall(function()
+local okVIM
+okVIM, VirtualInputManager = pcall(function()
     return game:GetService("VirtualInputManager")
 end)
 if not okVIM then VirtualInputManager = nil end
@@ -1685,7 +1688,7 @@ end
 
 -- Despues de simular una tecla, Roblox cree que usas teclado y oculta los controles
 -- tactiles. Un toque virtual en una esquina vacia le devuelve el modo tactil.
-local function restaurarModoTactil()
+restaurarModoTactil = function()
     if not VirtualInputManager then return end
     local camera = Workspace.CurrentCamera
     local ancho = camera and camera.ViewportSize.X or 800
@@ -2029,6 +2032,258 @@ end
 end
 
 --============================================================
+-- AUTOCOMBATE: IA de combate sencilla contra NPC (jugadores no jugables)
+-- Solo ataca NPC, nunca a otros jugadores.
+--============================================================
+
+local AutoCombate = {
+    rango = 60,      -- rango de busqueda (studs), se cambia con la barrita
+    seguir = true,   -- acercarse al objetivo
+    atacar = false,  -- atacar cuando esta cerca
+}
+
+do
+    local DISTANCIA_ATAQUE = 5    -- studs a los que se ataca
+    local INTERVALO_ATAQUE = 0.3  -- segundos entre ataques
+
+    local activo = false
+    local objetivo = nil          -- Humanoid del NPC marcado
+    local npcs = setmetatable({}, { __mode = "k" })
+    local conexionNPC = nil
+    local version = 0
+    local acumulado = 0
+    local ultimoAtaque = 0
+    local ultimoEnvio = 0
+    local posAnterior = nil
+    local tiempoAtasco = 0
+    local avisado = false
+
+    -- NPC = Humanoid que no es de ningun jugador (ni el mio)
+    local function esNPC(humanoid)
+        local modelo = humanoid.Parent
+        if not modelo or not modelo:IsA("Model") then return false end
+        if modelo == Player.Character then return false end
+        if Players:GetPlayerFromCharacter(modelo) then return false end
+        return true
+    end
+
+    local function registrar(inst)
+        if inst:IsA("Humanoid") then
+            npcs[inst] = true
+        end
+    end
+
+    local function raizDe(humanoid)
+        local modelo = humanoid.Parent
+        if not modelo then return nil end
+        return modelo:FindFirstChild("HumanoidRootPart")
+            or modelo.PrimaryPart
+            or modelo:FindFirstChildWhichIsA("BasePart")
+    end
+
+    -- Devuelve la raiz del NPC si sigue siendo un objetivo valido (vivo y dentro del rango)
+    local function valido(humanoid, myRoot, margen)
+        if not humanoid or humanoid.Parent == nil then return nil end
+        if humanoid.Health <= 0 then return nil end
+        if not esNPC(humanoid) then return nil end
+
+        local root = raizDe(humanoid)
+        if not root then return nil end
+        if (root.Position - myRoot.Position).Magnitude > AutoCombate.rango * margen then return nil end
+
+        return root
+    end
+
+    -- El NPC valido mas cercano
+    local function elegir(myRoot)
+        local mejor, mejorDistancia = nil, math.huge
+        for humanoid in pairs(npcs) do
+            local root = valido(humanoid, myRoot, 1)
+            if root then
+                local d = (root.Position - myRoot.Position).Magnitude
+                if d < mejorDistancia then
+                    mejor, mejorDistancia = humanoid, d
+                end
+            end
+        end
+        return mejor
+    end
+
+    -- Registra los NPC que ya existen (por partes para no congelar el juego)
+    local function escanear(miVersion)
+        local n = 0
+        for _, inst in ipairs(Workspace:GetDescendants()) do
+            if destroyed or not activo or version ~= miVersion then return end
+            if inst:IsA("Humanoid") then registrar(inst) end
+            n += 1
+            if n % 400 == 0 then task.wait() end
+        end
+    end
+
+    -- Ataque: Tool equipada si hay una; si no, un clic en el centro de la pantalla
+    local function atacar()
+        local character = Player.Character
+        local tool = character and character:FindFirstChildOfClass("Tool")
+        if tool then
+            pcall(function() tool:Activate() end)
+            return
+        end
+
+        if not VirtualInputManager then
+            if not avisado then
+                avisado = true
+                warn("[Maguie Hud] AutoCombate: VirtualInputManager no esta disponible")
+            end
+            return
+        end
+
+        local camera = Workspace.CurrentCamera
+        local x = camera and camera.ViewportSize.X / 2 or 400
+        local y = camera and camera.ViewportSize.Y / 2 or 200
+
+        local ok = pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+            VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+        end)
+
+        if ok then
+            -- Un clic simulado hace que Roblox crea que usas mouse y oculte los controles
+            -- tactiles: cuando pasa un momento sin ataques se devuelve el modo tactil.
+            ultimoEnvio = os.clock()
+            task.delay(0.7, function()
+                if os.clock() - ultimoEnvio >= 0.65 and restaurarModoTactil then
+                    restaurarModoTactil()
+                end
+            end)
+        end
+    end
+
+    local function soltar()
+        local character = Player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+
+        if humanoid and not lockActivo then humanoid.AutoRotate = true end
+        if humanoid and root then
+            pcall(function() humanoid:MoveTo(root.Position) end)
+        end
+
+        objetivo = nil
+        posAnterior = nil
+        tiempoAtasco = 0
+    end
+
+    -- Decisiones de la IA (10 veces por segundo): elegir objetivo, acercarse y atacar
+    local function decidir(myRoot, myHumanoid)
+        local root = valido(objetivo, myRoot, 1.2)
+
+        if not root then
+            objetivo = elegir(myRoot)
+            root = objetivo and valido(objetivo, myRoot, 1)
+        end
+
+        if not root then
+            -- Sin objetivo: se detiene y el personaje vuelve a girar normal
+            objetivo = nil
+            posAnterior = nil
+            tiempoAtasco = 0
+            if not lockActivo then myHumanoid.AutoRotate = true end
+            return
+        end
+
+        local distancia = (root.Position - myRoot.Position).Magnitude
+
+        if AutoCombate.seguir then
+            if distancia > DISTANCIA_ATAQUE then
+                pcall(function() myHumanoid:MoveTo(root.Position) end)
+
+                -- Si casi no avanza durante un segundo, salta para librar el obstaculo
+                tiempoAtasco += 0.1
+                if tiempoAtasco >= 1 then
+                    tiempoAtasco = 0
+                    if posAnterior and (myRoot.Position - posAnterior).Magnitude < 1 then
+                        myHumanoid.Jump = true
+                    end
+                    posAnterior = myRoot.Position
+                end
+            else
+                pcall(function() myHumanoid:MoveTo(myRoot.Position) end)
+                tiempoAtasco = 0
+                posAnterior = nil
+            end
+        end
+
+        if AutoCombate.atacar
+            and distancia <= DISTANCIA_ATAQUE + 2
+            and os.clock() - ultimoAtaque >= INTERVALO_ATAQUE then
+            ultimoAtaque = os.clock()
+            atacar()
+        end
+    end
+
+    connect(RunService.Heartbeat, function(dt)
+        if destroyed or not activo then return end
+
+        local character = Player.Character
+        local myRoot = character and character:FindFirstChild("HumanoidRootPart")
+        local myHumanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+        if not (myRoot and myHumanoid and myHumanoid.Health > 0) then
+            objetivo = nil
+            return
+        end
+
+        acumulado += dt
+        if acumulado >= 0.1 then
+            acumulado = 0
+            decidir(myRoot, myHumanoid)
+        end
+
+        -- Giro suave hacia el objetivo (si el Auto Lock esta activo, el se encarga del giro)
+        if objetivo and not lockActivo then
+            local root = raizDe(objetivo)
+            if root then
+                myHumanoid.AutoRotate = false
+                if not myHumanoid.Sit then
+                    local punto = Vector3.new(root.Position.X, myRoot.Position.Y, root.Position.Z)
+                    if (punto - myRoot.Position).Magnitude > 0.1 then
+                        local giro = CFrame.lookAt(myRoot.Position, punto)
+                        myRoot.CFrame = myRoot.CFrame:Lerp(giro, 1 - math.exp(-18 * dt))
+                    end
+                end
+            end
+        end
+    end)
+
+    AutoCombate.activar = function(value)
+        version += 1
+        activo = value
+
+        if value then
+            if not conexionNPC then
+                conexionNPC = connect(Workspace.DescendantAdded, registrar)
+            end
+            task.spawn(escanear, version)
+        else
+            if conexionNPC then
+                conexionNPC:Disconnect()
+                conexionNPC = nil
+            end
+            soltar()
+        end
+    end
+
+    AutoCombate.limpiar = function()
+        activo = false
+        if conexionNPC then
+            conexionNPC:Disconnect()
+            conexionNPC = nil
+        end
+        pcall(soltar)
+    end
+end
+
+--============================================================
 -- CONTROLES EXTRA: barrita (slider) reutilizable
 --============================================================
 
@@ -2282,10 +2537,34 @@ construir(S_RENDIMIENTO, function(p)
 end)
 
 --============================================================
--- SECCIONES 5 A 9: vacias, listas para nuevas mecanicas
+-- SECCION 5: AUTOCOMBATE
 --============================================================
 
-for i = 5, 9 do
+construir(S_AUTOCOMBATE, function(p)
+    section(p, "AUTOCOMBATE")
+
+    toggle(p, "Auto combate", false, function(value)
+        AutoCombate.activar(value)
+    end)
+
+    toggle(p, "Seguir objetivo", true, function(value)
+        AutoCombate.seguir = value
+    end)
+
+    toggle(p, "Atacar", false, function(value)
+        AutoCombate.atacar = value
+    end)
+
+    slider(p, "Rango", 10, 150, AutoCombate.rango, function(valor)
+        AutoCombate.rango = valor
+    end)
+end)
+
+--============================================================
+-- SECCIONES 6 A 9: vacias, listas para nuevas mecanicas
+--============================================================
+
+for i = 6, 9 do
     construir("SECCION " .. i, function(p)
         section(p, "SECCION " .. i)
     end)
@@ -2486,6 +2765,7 @@ destroyHub = function()
 
     pcall(function() RunService:UnbindFromRenderStep("MaguieHud_PlayerLock") end)
     pcall(restaurarRendimiento)
+    pcall(function() AutoCombate.limpiar() end)
     pcall(soltarPersonaje)
 
     for _, connection in ipairs(connections) do
