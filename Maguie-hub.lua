@@ -9,7 +9,7 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. BOTONES      -> Auto Lock (objetivo automatico dentro de un rango, camara y cuerpo hacia el) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5. AUTOCOMBATE  -> IA de combate contra NPC (correr, girar, combos de 3 M1 + habilidad, revisa atacantes cada 10 s)
+     5. AUTOCOMBATE  -> IA de combate contra NPC (correr con Shift, dash, combos de 3 M1 + habilidades listas, revisa atacantes cada 10 s)
      6 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
@@ -2041,15 +2041,22 @@ local AutoCombate = {
     seguir = true,    -- correr hacia el objetivo
     atacar = false,   -- combos: 3 M1 + una de las 4 habilidades
     porTecla = false, -- true: las habilidades se usan simulando las teclas 1-4
+    dash = true,      -- usar el dash para acercarse mas rapido
 }
 
 do
     local DISTANCIA_ATAQUE = 5     -- studs a los que se ataca
     local VELOCIDAD_CORRER = 26    -- velocidad al ir hacia el objetivo
-    local INTERVALO_M1 = 0.35      -- segundos entre cada M1
-    local PAUSA_COMBO = 0.6        -- pausa despues de la habilidad
+    local INTERVALO_M1 = 0.27      -- segundos entre cada M1 (un poco mas rapido)
+    local PAUSA_COMBO = 0.5        -- pausa despues del combo
     local REVISION_ATACANTE = 10   -- cada cuantos segundos revisa si otro NPC lo ataca
     local RADIO_ATACANTE = 18      -- a que distancia busca NPC que lo ataquen
+    local TECLA_CORRER = Enum.KeyCode.LeftShift -- sprint del juego (se mantiene presionada)
+    local TECLA_DASH = Enum.KeyCode.Q           -- dash del juego
+    local DISTANCIA_DASH = 14      -- si el objetivo esta mas lejos que esto, usa el dash
+    local ESPERA_DASH = 2.5        -- segundos minimos entre dashes
+    -- Cadenas: despues de la 4 sigue la 3, y despues de la 3 sigue la 2 (solo si estan listas)
+    local SIGUIENTE_HABILIDAD = { [3] = 2, [4] = 3 }
     local TECLAS_HABILIDAD = {
         Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three, Enum.KeyCode.Four,
     }
@@ -2079,7 +2086,10 @@ do
     local ultimoDano = 0
     local saludPrevia = nil
     local velocidadOriginal = nil
+    local corriendoConShift = false
+    local ultimoDash = 0
     local avisado = false
+    local programarRestauracion
 
     -- NPC = Humanoid que no es de ningun jugador (ni el mio)
     local function esNPC(humanoid)
@@ -2182,8 +2192,41 @@ do
         end
     end
 
-    -- Correr: sube la velocidad mientras va hacia el objetivo y la devuelve despues
+    local function aviso(motivo)
+        if avisado then return end
+        avisado = true
+        warn("[Maguie Hud] AutoCombate: " .. tostring(motivo))
+    end
+
+    -- Un clic o una tecla simulada hace que Roblox crea que usas mouse o teclado y oculte
+    -- los controles tactiles: cuando pasa un momento sin envios se devuelve el modo tactil.
+    programarRestauracion = function()
+        huboEnvio = true
+        ultimoEnvio = os.clock()
+        task.delay(0.7, function()
+            if os.clock() - ultimoEnvio >= 0.65 and restaurarModoTactil then
+                restaurarModoTactil()
+            end
+        end)
+    end
+
+    -- Correr: mantiene presionado Shift (el sprint del juego) mientras haya objetivo.
+    -- Si no se puede simular la tecla, sube la velocidad como respaldo.
     local function correr(humanoid, si)
+        if VirtualInputManager then
+            if si ~= corriendoConShift then
+                local ok = pcall(function()
+                    VirtualInputManager:SendKeyEvent(si, TECLA_CORRER, false, game)
+                end)
+                if ok then
+                    corriendoConShift = si
+                    programarRestauracion()
+                end
+            end
+            return
+        end
+
+        if not humanoid then return end
         if si then
             if velocidadOriginal == nil then velocidadOriginal = humanoid.WalkSpeed end
             humanoid.WalkSpeed = math.max(velocidadOriginal, VELOCIDAD_CORRER)
@@ -2193,23 +2236,6 @@ do
         end
     end
 
-    local function aviso(motivo)
-        if avisado then return end
-        avisado = true
-        warn("[Maguie Hud] AutoCombate: " .. tostring(motivo))
-    end
-
-    -- Un clic o una tecla simulada hace que Roblox crea que usas mouse o teclado y oculte
-    -- los controles tactiles: cuando pasa un momento sin envios se devuelve el modo tactil.
-    local function programarRestauracion()
-        huboEnvio = true
-        ultimoEnvio = os.clock()
-        task.delay(0.7, function()
-            if os.clock() - ultimoEnvio >= 0.65 and restaurarModoTactil then
-                restaurarModoTactil()
-            end
-        end)
-    end
 
     -- M1: usa la herramienta equipada si hay una; si no, un clic en el centro de la pantalla
     local function golpear()
@@ -2279,47 +2305,151 @@ do
         end
     end
 
-    -- Habilidad n (1-4): si son herramientas se equipan y activan sin simular teclado;
-    -- si no hay herramientas (o se eligio "por tecla"), se simula la tecla n
+    -- Estado de cada habilidad: cuando se puede volver a intentar y cuanto tarda en recargar
+    -- (la recarga se va aprendiendo sola de cuanto pasa entre un uso y el siguiente)
+    local estadoHabilidad = {}
+    for n = 1, 4 do
+        estadoHabilidad[n] = { bloqueadaHasta = 0, ultimoExito = nil, recarga = 3 }
+    end
+
+    local function miAnimator()
+        local character = Player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        return humanoid and humanoid:FindFirstChildOfClass("Animator")
+    end
+
+    local function pistasAccion(animator)
+        local lista = {}
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            if PRIORIDADES_ATAQUE[track.Priority] then lista[track] = true end
+        end
+        return lista
+    end
+
+    -- Lista = no esta en espera y, si es una herramienta, esta habilitada
+    local function habilidadLista(n)
+        if os.clock() < estadoHabilidad[n].bloqueadaHasta then return false end
+        actualizarHabilidades()
+        local tool = habilidades[n]
+        if tool and not tool.Enabled then return false end
+        return true
+    end
+
+    -- Usa la habilidad n (1-4): si son herramientas se equipan y activan sin simular teclado;
+    -- si no hay herramientas (o se eligio "por tecla"), se simula la tecla n.
+    -- Devuelve (true, animacion) si de verdad se uso.
     local function usarHabilidad(n)
         actualizarHabilidades()
 
         local character = Player.Character
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local animator = miAnimator()
+        local antes = animator and pistasAccion(animator) or {}
         local tool = habilidades[n]
+        local porHerramienta = tool and humanoid and not AutoCombate.porTecla
 
-        if tool and humanoid and not AutoCombate.porTecla then
+        if porHerramienta then
             pcall(function() humanoid:EquipTool(tool) end)
             task.wait(0.2)
-
             -- Si el juego ya la uso al equiparla, la herramienta vuelve sola a la mochila
             if tool.Parent == character then
                 pcall(function() tool:Activate() end)
-                task.wait(0.3)
             end
-
-            pcall(function() humanoid:UnequipTools() end)
-            return
+        else
+            enviarTecla(TECLAS_HABILIDAD[n])
         end
 
-        enviarTecla(TECLAS_HABILIDAD[n])
+        -- Comprueba que se uso: empieza una animacion de accion nueva (o la herramienta se deshabilita)
+        local nueva = nil
+        if animator then
+            local limite = os.clock() + 0.5
+            repeat
+                for track in pairs(pistasAccion(animator)) do
+                    if not antes[track] then
+                        nueva = track
+                        break
+                    end
+                end
+                if not nueva then task.wait(0.05) end
+            until nueva or os.clock() >= limite
+        end
+
+        local exito = (animator == nil) or (nueva ~= nil) or (tool ~= nil and not tool.Enabled)
+
+        if porHerramienta then
+            task.wait(0.15)
+            pcall(function() humanoid:UnequipTools() end)
+        end
+
+        local e = estadoHabilidad[n]
+        local ahora = os.clock()
+
+        if exito then
+            if e.ultimoExito then
+                local intervalo = ahora - e.ultimoExito
+                if intervalo > 1 and intervalo < 90 then
+                    e.recarga = math.max(1, intervalo - 0.5)
+                end
+            end
+            e.ultimoExito = ahora
+            e.bloqueadaHasta = ahora + e.recarga
+            return true, nueva
+        end
+
+        -- No estaba lista: se vuelve a intentar mas tarde
+        e.bloqueadaHasta = ahora + 1.5
+        return false, nil
     end
 
-    -- Combo: 3 M1 y una de las 4 habilidades al azar
+    -- Espera a que termine la animacion de la habilidad (maximo 2.5 s)
+    local function esperarFin(track)
+        if typeof(track) ~= "Instance" then
+            task.wait(0.5)
+            return
+        end
+        local limite = os.clock() + 2.5
+        while track.IsPlaying and os.clock() < limite and not destroyed and activo do
+            task.wait(0.05)
+        end
+    end
+
+    -- Combo: 3 M1 y una habilidad al azar entre las que estan listas.
+    -- Cadenas: 4 -> 3 -> 2 (cada paso solo si esa habilidad esta lista).
     local function ejecutarCombo(miVersion)
-        local n = math.random(1, 4)
-        if n == ultimaHabilidad then n = math.random(1, 4) end -- evita repetir muy seguido
-        ultimaHabilidad = n
+        local function vigente()
+            return not destroyed and activo and version == miVersion
+        end
 
         for _ = 1, 3 do
-            if destroyed or not activo or version ~= miVersion then return end
+            if not vigente() then return end
             golpear()
             task.wait(INTERVALO_M1)
         end
 
-        if destroyed or not activo or version ~= miVersion then return end
-        usarHabilidad(n)
-        task.wait(PAUSA_COMBO)
+        local disponibles = {}
+        for n = 1, 4 do
+            if habilidadLista(n) then table.insert(disponibles, n) end
+        end
+
+        if #disponibles > 0 and vigente() then
+            local n = disponibles[math.random(1, #disponibles)]
+
+            while n and vigente() do
+                local exito, animacion = usarHabilidad(n)
+                if not exito then break end
+
+                esperarFin(animacion)
+
+                local siguiente = SIGUIENTE_HABILIDAD[n]
+                if siguiente and vigente() and habilidadLista(siguiente) then
+                    n = siguiente
+                else
+                    n = nil
+                end
+            end
+        end
+
+        if vigente() then task.wait(PAUSA_COMBO) end
     end
 
     local function soltar()
@@ -2327,10 +2457,8 @@ do
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
         local root = character and character:FindFirstChild("HumanoidRootPart")
 
-        if humanoid then
-            correr(humanoid, false)
-            if not lockActivo then humanoid.AutoRotate = true end
-        end
+        correr(humanoid, false)
+        if humanoid and not lockActivo then humanoid.AutoRotate = true end
         if humanoid and root then
             pcall(function() humanoid:MoveTo(root.Position) end)
         end
@@ -2373,9 +2501,19 @@ do
         local distancia = (root.Position - myRoot.Position).Magnitude
 
         if AutoCombate.seguir then
+            -- Siempre corriendo mientras haya objetivo
+            correr(myHumanoid, true)
+
             if distancia > DISTANCIA_ATAQUE then
-                correr(myHumanoid, true)
                 pcall(function() myHumanoid:MoveTo(root.Position) end)
+
+                -- Dash para acercarse mas rapido cuando esta lejos
+                if AutoCombate.dash
+                    and distancia > DISTANCIA_DASH
+                    and os.clock() - ultimoDash >= ESPERA_DASH then
+                    ultimoDash = os.clock()
+                    task.spawn(enviarTecla, TECLA_DASH)
+                end
 
                 -- Si casi no avanza durante un segundo, salta para librar el obstaculo
                 tiempoAtasco += 0.1
@@ -2387,7 +2525,6 @@ do
                     posAnterior = myRoot.Position
                 end
             else
-                correr(myHumanoid, false)
                 pcall(function() myHumanoid:MoveTo(myRoot.Position) end)
                 tiempoAtasco = 0
                 posAnterior = nil
@@ -2416,6 +2553,7 @@ do
             objetivo = nil
             velocidadOriginal = nil
             saludPrevia = nil
+            correr(nil, false)
             return
         end
 
@@ -2753,6 +2891,10 @@ construir(S_AUTOCOMBATE, function(p)
 
     toggle(p, "Combos", false, function(value)
         AutoCombate.atacar = value
+    end)
+
+    toggle(p, "Usar dash", true, function(value)
+        AutoCombate.dash = value
     end)
 
     toggle(p, "Habilidades por tecla", false, function(value)
