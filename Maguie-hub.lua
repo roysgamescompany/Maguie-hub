@@ -9,7 +9,7 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. BOTONES      -> Auto Lock (objetivo automatico dentro de un rango, camara y cuerpo hacia el) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5. AUTOCOMBATE  -> IA de combate sencilla contra NPC (seguir, girar y atacar)
+     5. AUTOCOMBATE  -> IA de combate contra NPC (correr, girar, combos de 3 M1 + habilidad, revisa atacantes cada 10 s)
      6 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
@@ -2037,25 +2037,48 @@ end
 --============================================================
 
 local AutoCombate = {
-    rango = 60,      -- rango de busqueda (studs), se cambia con la barrita
-    seguir = true,   -- acercarse al objetivo
-    atacar = false,  -- atacar cuando esta cerca
+    rango = 60,       -- rango de busqueda (studs), se cambia con la barrita
+    seguir = true,    -- correr hacia el objetivo
+    atacar = false,   -- combos: 3 M1 + una de las 4 habilidades
+    porTecla = false, -- true: las habilidades se usan simulando las teclas 1-4
 }
 
 do
-    local DISTANCIA_ATAQUE = 5    -- studs a los que se ataca
-    local INTERVALO_ATAQUE = 0.3  -- segundos entre ataques
+    local DISTANCIA_ATAQUE = 5     -- studs a los que se ataca
+    local VELOCIDAD_CORRER = 26    -- velocidad al ir hacia el objetivo
+    local INTERVALO_M1 = 0.35      -- segundos entre cada M1
+    local PAUSA_COMBO = 0.6        -- pausa despues de la habilidad
+    local REVISION_ATACANTE = 10   -- cada cuantos segundos revisa si otro NPC lo ataca
+    local RADIO_ATACANTE = 18      -- a que distancia busca NPC que lo ataquen
+    local TECLAS_HABILIDAD = {
+        Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three, Enum.KeyCode.Four,
+    }
+
+    -- Las animaciones de ataque usan prioridad "Action"; idle, caminar y saltar usan otras
+    local PRIORIDADES_ATAQUE = {
+        [Enum.AnimationPriority.Action] = true,
+        [Enum.AnimationPriority.Action2] = true,
+        [Enum.AnimationPriority.Action3] = true,
+        [Enum.AnimationPriority.Action4] = true,
+    }
 
     local activo = false
-    local objetivo = nil          -- Humanoid del NPC marcado
+    local objetivo = nil           -- Humanoid del NPC marcado
     local npcs = setmetatable({}, { __mode = "k" })
+    local habilidades = {}         -- herramientas (habilidades) en orden de aparicion
     local conexionNPC = nil
     local version = 0
     local acumulado = 0
-    local ultimoAtaque = 0
-    local ultimoEnvio = 0
-    local posAnterior = nil
+    local tiempoRevision = 0
     local tiempoAtasco = 0
+    local posAnterior = nil
+    local enCombo = false
+    local ultimaHabilidad = 0
+    local ultimoEnvio = 0
+    local huboEnvio = false
+    local ultimoDano = 0
+    local saludPrevia = nil
+    local velocidadOriginal = nil
     local avisado = false
 
     -- NPC = Humanoid que no es de ningun jugador (ni el mio)
@@ -2109,6 +2132,45 @@ do
         return mejor
     end
 
+    -- NPC que me esta atacando: el que tiene una animacion de ataque mirandome.
+    -- Si no se detecta ninguna pero me hicieron dano hace poco, el NPC mas cercano.
+    local function buscarAtacante(myRoot)
+        local porAnimacion, distanciaAnimacion = nil, math.huge
+        local cercano, distanciaCercano = nil, math.huge
+
+        for humanoid in pairs(npcs) do
+            local root = valido(humanoid, myRoot, 1)
+            if root then
+                local offset = myRoot.Position - root.Position
+                local distancia = offset.Magnitude
+
+                if distancia <= RADIO_ATACANTE then
+                    if distancia < distanciaCercano then
+                        cercano, distanciaCercano = humanoid, distancia
+                    end
+
+                    local animator = humanoid:FindFirstChildOfClass("Animator")
+                    if animator and distancia < distanciaAnimacion then
+                        local mirandome = distancia < 0.1
+                            or root.CFrame.LookVector:Dot(offset.Unit) > 0.2
+                        if mirandome then
+                            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                                if PRIORIDADES_ATAQUE[track.Priority] then
+                                    porAnimacion, distanciaAnimacion = humanoid, distancia
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if porAnimacion then return porAnimacion end
+        if cercano and os.clock() - ultimoDano < REVISION_ATACANTE then return cercano end
+        return nil
+    end
+
     -- Registra los NPC que ya existen (por partes para no congelar el juego)
     local function escanear(miVersion)
         local n = 0
@@ -2120,8 +2182,37 @@ do
         end
     end
 
-    -- Ataque: Tool equipada si hay una; si no, un clic en el centro de la pantalla
-    local function atacar()
+    -- Correr: sube la velocidad mientras va hacia el objetivo y la devuelve despues
+    local function correr(humanoid, si)
+        if si then
+            if velocidadOriginal == nil then velocidadOriginal = humanoid.WalkSpeed end
+            humanoid.WalkSpeed = math.max(velocidadOriginal, VELOCIDAD_CORRER)
+        elseif velocidadOriginal ~= nil then
+            humanoid.WalkSpeed = velocidadOriginal
+            velocidadOriginal = nil
+        end
+    end
+
+    local function aviso(motivo)
+        if avisado then return end
+        avisado = true
+        warn("[Maguie Hud] AutoCombate: " .. tostring(motivo))
+    end
+
+    -- Un clic o una tecla simulada hace que Roblox crea que usas mouse o teclado y oculte
+    -- los controles tactiles: cuando pasa un momento sin envios se devuelve el modo tactil.
+    local function programarRestauracion()
+        huboEnvio = true
+        ultimoEnvio = os.clock()
+        task.delay(0.7, function()
+            if os.clock() - ultimoEnvio >= 0.65 and restaurarModoTactil then
+                restaurarModoTactil()
+            end
+        end)
+    end
+
+    -- M1: usa la herramienta equipada si hay una; si no, un clic en el centro de la pantalla
+    local function golpear()
         local character = Player.Character
         local tool = character and character:FindFirstChildOfClass("Tool")
         if tool then
@@ -2130,10 +2221,7 @@ do
         end
 
         if not VirtualInputManager then
-            if not avisado then
-                avisado = true
-                warn("[Maguie Hud] AutoCombate: VirtualInputManager no esta disponible")
-            end
+            aviso("VirtualInputManager no esta disponible")
             return
         end
 
@@ -2145,17 +2233,93 @@ do
             VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
             VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
         end)
+        if ok then programarRestauracion() end
+    end
 
-        if ok then
-            -- Un clic simulado hace que Roblox crea que usas mouse y oculte los controles
-            -- tactiles: cuando pasa un momento sin ataques se devuelve el modo tactil.
-            ultimoEnvio = os.clock()
-            task.delay(0.7, function()
-                if os.clock() - ultimoEnvio >= 0.65 and restaurarModoTactil then
-                    restaurarModoTactil()
-                end
-            end)
+    local function enviarTecla(tecla)
+        if not VirtualInputManager then
+            aviso("VirtualInputManager no esta disponible")
+            return
         end
+
+        local ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(true, tecla, false, game)
+        end)
+        if not ok then return end
+
+        task.wait(0.08)
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(false, tecla, false, game)
+        end)
+        programarRestauracion()
+    end
+
+    -- Habilidades = herramientas del hotbar, en el orden en que aparecen
+    local function registrarHerramienta(tool)
+        if not tool:IsA("Tool") then return end
+        for _, t in ipairs(habilidades) do
+            if t == tool then return end
+        end
+        table.insert(habilidades, tool)
+    end
+
+    local function actualizarHabilidades()
+        for i = #habilidades, 1, -1 do
+            if habilidades[i].Parent == nil then table.remove(habilidades, i) end
+        end
+
+        local mochila = Player:FindFirstChildOfClass("Backpack")
+        if mochila then
+            for _, hijo in ipairs(mochila:GetChildren()) do registrarHerramienta(hijo) end
+        end
+
+        local character = Player.Character
+        if character then
+            for _, hijo in ipairs(character:GetChildren()) do registrarHerramienta(hijo) end
+        end
+    end
+
+    -- Habilidad n (1-4): si son herramientas se equipan y activan sin simular teclado;
+    -- si no hay herramientas (o se eligio "por tecla"), se simula la tecla n
+    local function usarHabilidad(n)
+        actualizarHabilidades()
+
+        local character = Player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local tool = habilidades[n]
+
+        if tool and humanoid and not AutoCombate.porTecla then
+            pcall(function() humanoid:EquipTool(tool) end)
+            task.wait(0.2)
+
+            -- Si el juego ya la uso al equiparla, la herramienta vuelve sola a la mochila
+            if tool.Parent == character then
+                pcall(function() tool:Activate() end)
+                task.wait(0.3)
+            end
+
+            pcall(function() humanoid:UnequipTools() end)
+            return
+        end
+
+        enviarTecla(TECLAS_HABILIDAD[n])
+    end
+
+    -- Combo: 3 M1 y una de las 4 habilidades al azar
+    local function ejecutarCombo(miVersion)
+        local n = math.random(1, 4)
+        if n == ultimaHabilidad then n = math.random(1, 4) end -- evita repetir muy seguido
+        ultimaHabilidad = n
+
+        for _ = 1, 3 do
+            if destroyed or not activo or version ~= miVersion then return end
+            golpear()
+            task.wait(INTERVALO_M1)
+        end
+
+        if destroyed or not activo or version ~= miVersion then return end
+        usarHabilidad(n)
+        task.wait(PAUSA_COMBO)
     end
 
     local function soltar()
@@ -2163,7 +2327,10 @@ do
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
         local root = character and character:FindFirstChild("HumanoidRootPart")
 
-        if humanoid and not lockActivo then humanoid.AutoRotate = true end
+        if humanoid then
+            correr(humanoid, false)
+            if not lockActivo then humanoid.AutoRotate = true end
+        end
         if humanoid and root then
             pcall(function() humanoid:MoveTo(root.Position) end)
         end
@@ -2173,7 +2340,7 @@ do
         tiempoAtasco = 0
     end
 
-    -- Decisiones de la IA (10 veces por segundo): elegir objetivo, acercarse y atacar
+    -- Decisiones de la IA (10 veces por segundo): objetivo, correr hacia el y combos
     local function decidir(myRoot, myHumanoid)
         local root = valido(objetivo, myRoot, 1.2)
 
@@ -2182,11 +2349,23 @@ do
             root = objetivo and valido(objetivo, myRoot, 1)
         end
 
+        -- Cada 10 segundos revisa si otro NPC lo esta atacando y cambia de objetivo
+        tiempoRevision += 0.1
+        if tiempoRevision >= REVISION_ATACANTE then
+            tiempoRevision = 0
+            local atacante = buscarAtacante(myRoot)
+            if atacante and atacante ~= objetivo then
+                objetivo = atacante
+                root = valido(objetivo, myRoot, 1) or root
+            end
+        end
+
         if not root then
             -- Sin objetivo: se detiene y el personaje vuelve a girar normal
             objetivo = nil
             posAnterior = nil
             tiempoAtasco = 0
+            correr(myHumanoid, false)
             if not lockActivo then myHumanoid.AutoRotate = true end
             return
         end
@@ -2195,6 +2374,7 @@ do
 
         if AutoCombate.seguir then
             if distancia > DISTANCIA_ATAQUE then
+                correr(myHumanoid, true)
                 pcall(function() myHumanoid:MoveTo(root.Position) end)
 
                 -- Si casi no avanza durante un segundo, salta para librar el obstaculo
@@ -2207,17 +2387,21 @@ do
                     posAnterior = myRoot.Position
                 end
             else
+                correr(myHumanoid, false)
                 pcall(function() myHumanoid:MoveTo(myRoot.Position) end)
                 tiempoAtasco = 0
                 posAnterior = nil
             end
         end
 
-        if AutoCombate.atacar
-            and distancia <= DISTANCIA_ATAQUE + 2
-            and os.clock() - ultimoAtaque >= INTERVALO_ATAQUE then
-            ultimoAtaque = os.clock()
-            atacar()
+        -- Combo (3 M1 + habilidad al azar) cuando esta cerca
+        if AutoCombate.atacar and not enCombo and distancia <= DISTANCIA_ATAQUE + 2 then
+            enCombo = true
+            local miVersion = version
+            task.spawn(function()
+                ejecutarCombo(miVersion)
+                enCombo = false
+            end)
         end
     end
 
@@ -2230,8 +2414,16 @@ do
 
         if not (myRoot and myHumanoid and myHumanoid.Health > 0) then
             objetivo = nil
+            velocidadOriginal = nil
+            saludPrevia = nil
             return
         end
+
+        -- Registro de dano recibido (ayuda a detectar quien me ataca)
+        if saludPrevia and myHumanoid.Health < saludPrevia - 0.5 then
+            ultimoDano = os.clock()
+        end
+        saludPrevia = myHumanoid.Health
 
         acumulado += dt
         if acumulado >= 0.1 then
@@ -2260,6 +2452,7 @@ do
         activo = value
 
         if value then
+            tiempoRevision = 0
             if not conexionNPC then
                 conexionNPC = connect(Workspace.DescendantAdded, registrar)
             end
@@ -2269,7 +2462,14 @@ do
                 conexionNPC:Disconnect()
                 conexionNPC = nil
             end
+            enCombo = false
             soltar()
+
+            -- Devuelve el modo tactil (joystick y botones) si se envio algun clic o tecla
+            if huboEnvio and restaurarModoTactil then
+                huboEnvio = false
+                task.delay(0.2, restaurarModoTactil)
+            end
         end
     end
 
@@ -2551,8 +2751,12 @@ construir(S_AUTOCOMBATE, function(p)
         AutoCombate.seguir = value
     end)
 
-    toggle(p, "Atacar", false, function(value)
+    toggle(p, "Combos", false, function(value)
         AutoCombate.atacar = value
+    end)
+
+    toggle(p, "Habilidades por tecla", false, function(value)
+        AutoCombate.porTecla = value
     end)
 
     slider(p, "Rango", 10, 150, AutoCombate.rango, function(valor)
