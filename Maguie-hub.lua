@@ -205,6 +205,7 @@ end
 local loadingGui, terminarCarga
 
 do
+local function bloqueAislado()
 local LOADING_DURACION = 3 -- segundos que tarda la barra en llegar al 100%
 
 loadingGui = Instance.new("ScreenGui")
@@ -324,6 +325,8 @@ end
 -- Deja que se dibuje el primer cuadro antes de construir el resto del panel
 task.wait(0.1)
 
+end
+bloqueAislado()
 end
 
 --============================================================
@@ -1663,6 +1666,7 @@ end)
 local ultiHolder, ultiPosicionBloqueada, ultiModoDirecto, VirtualInputManager, restaurarModoTactil
 
 do
+local function bloqueAislado()
 local ULTI_TECLA = Enum.KeyCode.G
 local ULTI_DURACION = 0.08 -- segundos que la G se mantiene presionada
 local ULTI_TECLA_EXTRA = Enum.KeyCode.R -- "Modo directo": tecla que se mantiene despues de la G
@@ -1840,6 +1844,8 @@ hacerArrastrable(ultiButton, ultiHolder, function()
 end, { suave = true, umbral = 14, alTocar = tocarUlti })
 
 end
+bloqueAislado()
+end
 
 --============================================================
 -- RENDIMIENTO: opciones para ganar FPS (todas reversibles)
@@ -1848,6 +1854,7 @@ end
 local opcionesRendimiento, restaurarRendimiento
 
 do
+local function bloqueAislado()
 local Lighting = game:GetService("Lighting")
 
 -- Crea un optimizador: recorre `raiz`, aplica un cambio a todo lo que cumpla
@@ -2030,6 +2037,8 @@ restaurarRendimiento = function()
 end
 
 end
+bloqueAislado()
+end
 
 --============================================================
 -- AUTOCOMBATE: IA de combate sencilla contra NPC (jugadores no jugables)
@@ -2045,6 +2054,7 @@ local AutoCombate = {
 }
 
 do
+local function bloqueAislado()
     local DISTANCIA_ATAQUE = 5     -- studs a los que se ataca
     local VELOCIDAD_CORRER = 26    -- velocidad al ir hacia el objetivo
     local INTERVALO_M1 = 0.27      -- segundos entre cada M1 (un poco mas rapido)
@@ -2619,6 +2629,8 @@ do
         end
         pcall(soltar)
     end
+end
+bloqueAislado()
 end
 
 --============================================================
