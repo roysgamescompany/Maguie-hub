@@ -9,7 +9,7 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. BOTONES      -> Auto Lock (objetivo automatico dentro de un rango, camara y cuerpo hacia el) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5. AUTOCOMBATE  -> IA de combate contra NPC (correr con Shift, dash, combos de 3 M1 + habilidades listas, revisa atacantes cada 10 s)
+     5. AUTOCOMBATE  -> IA de combate contra NPC (movimiento de jugador humano: corre, orbita, esquiva y salta; combos de 3 M1 + habilidades listas)
      6 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
@@ -2055,7 +2055,11 @@ local AutoCombate = {
 
 do
 local function bloqueAislado()
-    local DISTANCIA_ATAQUE = 5     -- studs a los que se ataca
+    local DISTANCIA_IDEAL = 4.5    -- distancia a la que "baila" alrededor del objetivo
+    local DISTANCIA_MIN = 2.5      -- mas cerca que esto retrocede un poco
+    local DISTANCIA_COMBATE = 8    -- desde aqui ya lanza combos
+    local ESPERA_DASH_EVASIVO = 3  -- segundos minimos entre esquivas con dash
+    local PROB_ESQUIVAR = 0.5      -- probabilidad de esquivar cuando el objetivo ataca
     local VELOCIDAD_CORRER = 26    -- velocidad al ir hacia el objetivo
     local INTERVALO_M1 = 0.27      -- segundos entre cada M1 (un poco mas rapido)
     local PAUSA_COMBO = 0.5        -- pausa despues del combo
@@ -2098,6 +2102,16 @@ local function bloqueAislado()
     local velocidadOriginal = nil
     local corriendoConShift = false
     local ultimoDash = 0
+    local ultimoDashEvasivo = 0
+    local ladoOrbita = 1           -- 1 = a su derecha, -1 = a su izquierda
+    local proximoCambioLado = 0
+    local proximoSalto = 0
+    local empujeHasta = 0          -- mientras golpea, avanza hacia el objetivo
+    local evadirHasta = 0          -- mientras esquiva, se mueve hacia un lado
+    local ataquesVistos = setmetatable({}, { __mode = "k" })
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.RespectCanCollide = true
     local avisado = false
     local programarRestauracion
 
@@ -2432,6 +2446,7 @@ local function bloqueAislado()
 
         for _ = 1, 3 do
             if not vigente() then return end
+            empujeHasta = os.clock() + INTERVALO_M1 + 0.15 -- avanza hacia el objetivo mientras golpea
             golpear()
             task.wait(INTERVALO_M1)
         end
@@ -2478,7 +2493,31 @@ local function bloqueAislado()
         tiempoAtasco = 0
     end
 
-    -- Decisiones de la IA (10 veces por segundo): objetivo, correr hacia el y combos
+    -- Detecta cuando el objetivo EMPIEZA un ataque dirigido hacia mi
+    local function objetivoAtaca(humanoid, root, myRoot)
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if not animator then return false end
+
+        local offset = myRoot.Position - root.Position
+        local distancia = offset.Magnitude
+        if distancia > 14 then return false end
+        if distancia > 0.1 and root.CFrame.LookVector:Dot(offset.Unit) < 0.1 then return false end
+
+        local nuevo = false
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            if PRIORIDADES_ATAQUE[track.Priority] then
+                local anterior = ataquesVistos[track]
+                local posicion = track.TimePosition
+                ataquesVistos[track] = posicion
+                if (anterior == nil or posicion < anterior) and posicion < 0.35 then
+                    nuevo = true
+                end
+            end
+        end
+        return nuevo
+    end
+
+    -- Decisiones de la IA (10 veces por segundo): objetivo, dash, esquiva y combos
     local function decidir(myRoot, myHumanoid)
         local root = valido(objetivo, myRoot, 1.2)
 
@@ -2508,41 +2547,34 @@ local function bloqueAislado()
             return
         end
 
+        local ahora = os.clock()
         local distancia = (root.Position - myRoot.Position).Magnitude
 
-        if AutoCombate.seguir then
-            -- Siempre corriendo mientras haya objetivo
-            correr(myHumanoid, true)
+        -- Siempre corriendo mientras haya objetivo
+        if AutoCombate.seguir then correr(myHumanoid, true) end
 
-            if distancia > DISTANCIA_ATAQUE then
-                pcall(function() myHumanoid:MoveTo(root.Position) end)
-
-                -- Dash para acercarse mas rapido cuando esta lejos
-                if AutoCombate.dash
-                    and distancia > DISTANCIA_DASH
-                    and os.clock() - ultimoDash >= ESPERA_DASH then
-                    ultimoDash = os.clock()
-                    task.spawn(enviarTecla, TECLA_DASH)
-                end
-
-                -- Si casi no avanza durante un segundo, salta para librar el obstaculo
-                tiempoAtasco += 0.1
-                if tiempoAtasco >= 1 then
-                    tiempoAtasco = 0
-                    if posAnterior and (myRoot.Position - posAnterior).Magnitude < 1 then
-                        myHumanoid.Jump = true
-                    end
-                    posAnterior = myRoot.Position
-                end
-            else
-                pcall(function() myHumanoid:MoveTo(myRoot.Position) end)
-                tiempoAtasco = 0
-                posAnterior = nil
-            end
+        -- Dash de acercamiento cuando esta lejos
+        if AutoCombate.seguir and AutoCombate.dash
+            and distancia > DISTANCIA_DASH
+            and ahora - ultimoDash >= ESPERA_DASH then
+            ultimoDash = ahora
+            task.spawn(enviarTecla, TECLA_DASH)
         end
 
-        -- Combo (3 M1 + habilidad al azar) cuando esta cerca
-        if AutoCombate.atacar and not enCombo and distancia <= DISTANCIA_ATAQUE + 2 then
+        -- Esquiva: si el objetivo empieza un ataque, a veces se hace a un lado (con dash)
+        if AutoCombate.seguir
+            and ahora - ultimoDashEvasivo >= ESPERA_DASH_EVASIVO
+            and objetivoAtaca(objetivo, root, myRoot)
+            and math.random() < PROB_ESQUIVAR then
+            ultimoDashEvasivo = ahora
+            evadirHasta = ahora + 0.35
+            ladoOrbita = (math.random() < 0.5) and 1 or -1
+            proximoCambioLado = ahora + 1.2
+            if AutoCombate.dash then task.spawn(enviarTecla, TECLA_DASH) end
+        end
+
+        -- Combo (3 M1 + habilidades listas) cuando esta a rango
+        if AutoCombate.atacar and not enCombo and distancia <= DISTANCIA_COMBATE then
             enCombo = true
             local miVersion = version
             task.spawn(function()
@@ -2552,7 +2584,76 @@ local function bloqueAislado()
         end
     end
 
-    connect(RunService.Heartbeat, function(dt)
+    -- Movimiento fluido, cada cuadro, como un jugador humano: carrera directa con zigzag
+    -- cuando esta lejos; cerca orbita al objetivo, entra y sale, salta y cambia de lado.
+    local function mover(character, myRoot, myHumanoid, root, modeloObjetivo, dt)
+        local ahora = os.clock()
+
+        local haciaVec = Vector3.new(root.Position.X - myRoot.Position.X, 0, root.Position.Z - myRoot.Position.Z)
+        local distancia = haciaVec.Magnitude
+        if distancia < 0.1 then return end
+
+        local adelante = haciaVec.Unit
+        local derecha = Vector3.new(-adelante.Z, 0, adelante.X)
+
+        -- Cambia de lado de forma impredecible
+        if ahora >= proximoCambioLado then
+            ladoOrbita = -ladoOrbita
+            proximoCambioLado = ahora + 0.8 + math.random() * 1.6
+        end
+
+        local dir
+        if ahora < evadirHasta then
+            -- Esquiva: sale hacia un lado y un poco hacia atras
+            dir = derecha * ladoOrbita - adelante * 0.35
+        elseif distancia > DISTANCIA_COMBATE + 2 then
+            -- Lejos: carrera directa con un pequeno zigzag
+            dir = adelante + derecha * math.sin(ahora * 4) * 0.2
+        elseif ahora < empujeHasta and distancia > DISTANCIA_MIN + 0.5 then
+            -- Mientras golpea, se pega al objetivo
+            dir = adelante + derecha * ladoOrbita * 0.25
+        else
+            -- Pelea: orbita al objetivo manteniendo la distancia ideal
+            local ajuste = math.clamp((distancia - DISTANCIA_IDEAL) / DISTANCIA_IDEAL, -0.7, 0.7)
+            dir = derecha * ladoOrbita * 0.9 + adelante * ajuste
+            if distancia < DISTANCIA_MIN then dir = dir - adelante * 0.8 end
+        end
+
+        if dir.Magnitude < 0.05 then dir = adelante end
+        dir = dir.Unit
+
+        -- Si hay un obstaculo adelante, salta y a veces cambia de lado
+        rayParams.FilterDescendantsInstances = { character, modeloObjetivo }
+        local choque = Workspace:Raycast(myRoot.Position - Vector3.new(0, 1.5, 0), dir * 3.5, rayParams)
+        if choque and ahora >= proximoSalto then
+            myHumanoid.Jump = true
+            proximoSalto = ahora + 0.7
+            if math.random() < 0.5 then ladoOrbita = -ladoOrbita end
+        end
+
+        -- Saltos ocasionales mientras pelea
+        if distancia < DISTANCIA_COMBATE + 3 and ahora >= proximoSalto then
+            myHumanoid.Jump = true
+            proximoSalto = ahora + 1.5 + math.random() * 3
+        end
+
+        -- Si casi no avanza durante un rato estando lejos, salta y cambia de lado
+        tiempoAtasco += dt
+        if tiempoAtasco >= 0.8 then
+            tiempoAtasco = 0
+            if posAnterior and distancia > DISTANCIA_COMBATE and (myRoot.Position - posAnterior).Magnitude < 0.8 then
+                myHumanoid.Jump = true
+                ladoOrbita = -ladoOrbita
+            end
+            posAnterior = myRoot.Position
+        end
+
+        -- Movimiento directo (no se usa MoveTo: es tosco y se corta solo)
+        myHumanoid:Move(dir, false)
+    end
+
+    -- Se ejecuta DESPUES de los controles de Roblox para que nuestro movimiento no se cancele
+    RunService:BindToRenderStep("MaguieHud_AutoCombate", Enum.RenderPriority.Input.Value + 2, function(dt)
         if destroyed or not activo then return end
 
         local character = Player.Character
@@ -2579,16 +2680,22 @@ local function bloqueAislado()
             decidir(myRoot, myHumanoid)
         end
 
-        -- Giro suave hacia el objetivo (si el Auto Lock esta activo, el se encarga del giro)
-        if objetivo and not lockActivo then
+        if objetivo then
             local root = raizDe(objetivo)
             if root then
-                myHumanoid.AutoRotate = false
-                if not myHumanoid.Sit then
-                    local punto = Vector3.new(root.Position.X, myRoot.Position.Y, root.Position.Z)
-                    if (punto - myRoot.Position).Magnitude > 0.1 then
-                        local giro = CFrame.lookAt(myRoot.Position, punto)
-                        myRoot.CFrame = myRoot.CFrame:Lerp(giro, 1 - math.exp(-18 * dt))
+                if AutoCombate.seguir then
+                    mover(character, myRoot, myHumanoid, root, objetivo.Parent, dt)
+                end
+
+                -- Giro suave hacia el objetivo (si el Auto Lock esta activo, el se encarga del giro)
+                if not lockActivo then
+                    myHumanoid.AutoRotate = false
+                    if not myHumanoid.Sit then
+                        local punto = Vector3.new(root.Position.X, myRoot.Position.Y, root.Position.Z)
+                        if (punto - myRoot.Position).Magnitude > 0.1 then
+                            local giro = CFrame.lookAt(myRoot.Position, punto)
+                            myRoot.CFrame = myRoot.CFrame:Lerp(giro, 1 - math.exp(-22 * dt))
+                        end
                     end
                 end
             end
@@ -2627,6 +2734,7 @@ local function bloqueAislado()
             conexionNPC:Disconnect()
             conexionNPC = nil
         end
+        pcall(function() RunService:UnbindFromRenderStep("MaguieHud_AutoCombate") end)
         pcall(soltar)
     end
 end
