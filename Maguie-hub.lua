@@ -9,7 +9,7 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. BOTONES      -> Auto Lock (objetivo automatico dentro de un rango, camara y cuerpo hacia el) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5. AUTOCOMBATE  -> IA de combate contra NPC (movimiento de jugador humano: corre, orbita, esquiva y salta; combos de 3 M1 + habilidades listas)
+     5. AUTOCOMBATE  -> IA de combate para Naoya (camino inteligente, orbita, esquiva lateral, combos, lista para elegir objetivo)
      6 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
@@ -2050,7 +2050,10 @@ local AutoCombate = {
     seguir = true,    -- correr hacia el objetivo
     atacar = false,   -- combos: 3 M1 + una de las 4 habilidades
     porTecla = false, -- true: las habilidades se usan simulando las teclas 1-4
-    dash = true,      -- usar el dash para acercarse mas rapido
+    dash = true,      -- usar el dash (en modo Naoya: solo esquivas laterales)
+    naoya = true,     -- combos y reglas pensadas para Naoya (Head of the Hei)
+    usarR = true,     -- Naoya: R (Projection Sorcery) para cruzar la distancia
+    elegido = nil,    -- objetivo elegido en la lista (Player o Humanoid); nil = automatico
 }
 
 do
@@ -2058,8 +2061,17 @@ local function bloqueAislado()
     local DISTANCIA_IDEAL = 4.5    -- distancia a la que "baila" alrededor del objetivo
     local DISTANCIA_MIN = 2.5      -- mas cerca que esto retrocede un poco
     local DISTANCIA_COMBATE = 8    -- desde aqui ya lanza combos
-    local ESPERA_DASH_EVASIVO = 3  -- segundos minimos entre esquivas con dash
-    local PROB_ESQUIVAR = 0.5      -- probabilidad de esquivar cuando el objetivo ataca
+    local ESPERA_DASH_EVASIVO = 4  -- segundos minimos entre esquivas con dash
+    local PROB_ESQUIVAR = 0.3      -- probabilidad de esquivar cuando el objetivo ataca (no siempre)
+    -- Naoya (Head of the Hei): distancia maxima a la que conviene usar cada habilidad.
+    -- Si una habilidad falla, la proyeccion se acumula en TI y quedas congelado un rato,
+    -- asi que solo se usan cuando el objetivo esta al alcance.
+    local ALCANCE_HABILIDAD = { [1] = 6.5, [2] = 6.5, [3] = 12, [4] = 8 }
+    local TECLA_R = Enum.KeyCode.R          -- Projection Sorcery: cruza la distancia hasta un punto
+    local TECLA_VENGANZA = Enum.KeyCode.G   -- activa Venganza cuando la barra esta llena
+    local DISTANCIA_R = 24         -- usa R si el objetivo esta mas lejos que esto
+    local ALCANCE_R = 48           -- R llega hasta unos 50 studs
+    local ESPERA_R = 8             -- segundos minimos entre usos de R
     local VELOCIDAD_CORRER = 26    -- velocidad al ir hacia el objetivo
     local INTERVALO_M1 = 0.27      -- segundos entre cada M1 (un poco mas rapido)
     local PAUSA_COMBO = 0.5        -- pausa despues del combo
@@ -2112,6 +2124,17 @@ local function bloqueAislado()
     local rayParams = RaycastParams.new()
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     rayParams.RespectCanCollide = true
+    local PathfindingService = game:GetService("PathfindingService")
+    local ultimoR = 0
+    local ultimaVenganza = 0
+    local etiquetaVenganza = nil
+    local ultimaBusquedaVenganza = 0
+    local proximoDashLateral = 0
+    local rutaWaypoints = nil      -- camino calculado hacia el objetivo
+    local rutaIndice = 1
+    local rutaCalculando = false
+    local ultimaRuta = 0
+    local forzarRutaHasta = 0
     local avisado = false
     local programarRestauracion
 
@@ -2206,10 +2229,10 @@ local function bloqueAislado()
     end
 
     -- Registra los NPC que ya existen (por partes para no congelar el juego)
-    local function escanear(miVersion)
+    local function escanearTodo()
         local n = 0
         for _, inst in ipairs(Workspace:GetDescendants()) do
-            if destroyed or not activo or version ~= miVersion then return end
+            if destroyed then return end
             if inst:IsA("Humanoid") then registrar(inst) end
             n += 1
             if n % 400 == 0 then task.wait() end
@@ -2351,8 +2374,10 @@ local function bloqueAislado()
     end
 
     -- Lista = no esta en espera y, si es una herramienta, esta habilitada
-    local function habilidadLista(n)
+    local function habilidadLista(n, distancia)
         if os.clock() < estadoHabilidad[n].bloqueadaHasta then return false end
+        -- Modo Naoya: solo si el objetivo esta al alcance (evita fallar y congelarse)
+        if AutoCombate.naoya and distancia and distancia > ALCANCE_HABILIDAD[n] then return false end
         actualizarHabilidades()
         local tool = habilidades[n]
         if tool and not tool.Enabled then return false end
@@ -2437,23 +2462,47 @@ local function bloqueAislado()
         end
     end
 
-    -- Combo: 3 M1 y una habilidad al azar entre las que estan listas.
-    -- Cadenas: 4 -> 3 -> 2 (cada paso solo si esa habilidad esta lista).
+    -- Distancia (studs) hasta el objetivo actual
+    local function distanciaAlObjetivo()
+        local character = Player.Character
+        local myRoot = character and character:FindFirstChild("HumanoidRootPart")
+        local root = objetivo and raizDe(objetivo)
+        if not (myRoot and root) then return math.huge end
+        return (root.Position - myRoot.Position).Magnitude
+    end
+
+    -- Combo. Modo Naoya: abre con Projection Breaker (el mejor abridor), 4 M1 para completar
+    -- el Frame Freeze y sigue con las habilidades listas. Si no: 3 M1 + habilidad al azar.
+    -- Cadenas: 4 -> 3 -> 2 (cada paso solo si esa habilidad esta lista y al alcance).
     local function ejecutarCombo(miVersion)
         local function vigente()
             return not destroyed and activo and version == miVersion
         end
 
-        for _ = 1, 3 do
+        -- Abridor: Projection Breaker (habilidad 1)
+        local abrio = false
+        if AutoCombate.naoya and habilidadLista(1, distanciaAlObjetivo()) then
+            local exito, animacion = usarHabilidad(1)
+            if exito then
+                abrio = true
+                esperarFin(animacion)
+            end
+        end
+        if not vigente() then return end
+
+        for _ = 1, abrio and 4 or 3 do
             if not vigente() then return end
             empujeHasta = os.clock() + INTERVALO_M1 + 0.15 -- avanza hacia el objetivo mientras golpea
             golpear()
             task.wait(INTERVALO_M1)
         end
 
+        local distancia = distanciaAlObjetivo()
         local disponibles = {}
         for n = 1, 4 do
-            if habilidadLista(n) then table.insert(disponibles, n) end
+            if not (abrio and n == 1) and habilidadLista(n, distancia) then
+                table.insert(disponibles, n)
+            end
         end
 
         if #disponibles > 0 and vigente() then
@@ -2466,7 +2515,7 @@ local function bloqueAislado()
                 esperarFin(animacion)
 
                 local siguiente = SIGUIENTE_HABILIDAD[n]
-                if siguiente and vigente() and habilidadLista(siguiente) then
+                if siguiente and vigente() and habilidadLista(siguiente, distanciaAlObjetivo()) then
                     n = siguiente
                 else
                     n = nil
@@ -2491,6 +2540,7 @@ local function bloqueAislado()
         objetivo = nil
         posAnterior = nil
         tiempoAtasco = 0
+        rutaWaypoints = nil
     end
 
     -- Detecta cuando el objetivo EMPIEZA un ataque dirigido hacia mi
@@ -2517,23 +2567,196 @@ local function bloqueAislado()
         return nuevo
     end
 
-    -- Decisiones de la IA (10 veces por segundo): objetivo, dash, esquiva y combos
-    local function decidir(myRoot, myHumanoid)
-        local root = valido(objetivo, myRoot, 1.2)
+    -- Venganza (awakening de Naoya): el juego muestra "Presiona G para activar" con la barra llena
+    local function textoVenganza(texto)
+        local t = string.lower(texto or "")
+        return string.find(t, "presiona g", 1, true) ~= nil
+            or string.find(t, "press g", 1, true) ~= nil
+    end
 
-        if not root then
-            objetivo = elegir(myRoot)
-            root = objetivo and valido(objetivo, myRoot, 1)
+    local function venganzaLista()
+        local ahora = os.clock()
+
+        if (not etiquetaVenganza or not etiquetaVenganza.Parent)
+            and ahora - ultimaBusquedaVenganza >= 2 then
+            ultimaBusquedaVenganza = ahora
+            etiquetaVenganza = nil
+            local pgui = Player:FindFirstChildOfClass("PlayerGui")
+            if pgui then
+                for _, d in ipairs(pgui:GetDescendants()) do
+                    if (d:IsA("TextLabel") or d:IsA("TextButton"))
+                        and not d:IsDescendantOf(Gui)
+                        and textoVenganza(d.Text) then
+                        etiquetaVenganza = d
+                        break
+                    end
+                end
+            end
         end
 
-        -- Cada 10 segundos revisa si otro NPC lo esta atacando y cambia de objetivo
-        tiempoRevision += 0.1
-        if tiempoRevision >= REVISION_ATACANTE then
-            tiempoRevision = 0
-            local atacante = buscarAtacante(myRoot)
-            if atacante and atacante ~= objetivo then
-                objetivo = atacante
-                root = valido(objetivo, myRoot, 1) or root
+        local etiqueta = etiquetaVenganza
+        if not etiqueta or not etiqueta.Parent then return false end
+        if not textoVenganza(etiqueta.Text) then return false end
+
+        local obj = etiqueta
+        while obj and obj:IsA("GuiObject") do
+            if not obj.Visible then return false end
+            obj = obj.Parent
+        end
+        return true
+    end
+
+    -- Apunta la camara al objetivo unos instantes (para que la R de Naoya cruce hacia el)
+    local function apuntarCamara(duracion)
+        if lockActivo then return end -- el Auto Lock ya esta apuntando
+        local nombre = "MaguieHud_AutoCombateApuntar"
+        local fin = os.clock() + duracion
+
+        pcall(function() RunService:UnbindFromRenderStep(nombre) end)
+        RunService:BindToRenderStep(nombre, Enum.RenderPriority.Camera.Value + 1, function()
+            local camera = Workspace.CurrentCamera
+            local raiz = objetivo and raizDe(objetivo)
+            if destroyed or not camera or not raiz or os.clock() > fin then
+                RunService:UnbindFromRenderStep(nombre)
+                return
+            end
+            camera.CFrame = CFrame.lookAt(camera.CFrame.Position, raiz.Position)
+        end)
+    end
+
+    -- Esquiva hacia un LADO (nunca hacia atras): primero se mueve de lado y luego el dash
+    local function esquivarLateral(ahora)
+        ladoOrbita = (math.random() < 0.5) and 1 or -1
+        proximoCambioLado = ahora + 1.2
+        evadirHasta = ahora + 0.4
+        if AutoCombate.dash then
+            task.spawn(function()
+                task.wait(0.06)
+                enviarTecla(TECLA_DASH)
+            end)
+        end
+    end
+
+    -- CAMINO: pide la mejor ruta al objetivo para rodear estructuras sin atorarse
+    local function pedirRuta(inicio, destino)
+        if rutaCalculando then return end
+        rutaCalculando = true
+        ultimaRuta = os.clock()
+
+        task.spawn(function()
+            local path = PathfindingService:CreatePath({
+                AgentRadius = 2.5,
+                AgentHeight = 5.5,
+                AgentCanJump = true,
+                WaypointSpacing = 5,
+            })
+            local ok = pcall(function() path:ComputeAsync(inicio, destino) end)
+            rutaCalculando = false
+
+            if destroyed or not activo then return end
+            if ok and path.Status == Enum.PathStatus.Success then
+                rutaWaypoints = path:GetWaypoints()
+                rutaIndice = 2 -- el primero es el punto de salida
+            else
+                rutaWaypoints = nil
+            end
+        end)
+    end
+
+    -- Direccion hacia el siguiente punto del camino (nil si no hay camino)
+    local function seguirRuta(myRoot, myHumanoid)
+        if not rutaWaypoints then return nil end
+
+        local piesY = myRoot.Position.Y - (myHumanoid.HipHeight + myRoot.Size.Y / 2)
+        local punto = rutaWaypoints[rutaIndice]
+
+        while punto do
+            local plano = Vector3.new(punto.Position.X - myRoot.Position.X, 0, punto.Position.Z - myRoot.Position.Z)
+            if plano.Magnitude < 3 then
+                if punto.Action == Enum.PathWaypointAction.Jump then myHumanoid.Jump = true end
+                rutaIndice += 1
+                punto = rutaWaypoints[rutaIndice]
+            else
+                if punto.Position.Y - piesY > 2.2 then myHumanoid.Jump = true end
+                return plano.Unit
+            end
+        end
+
+        rutaWaypoints = nil -- llego al final del camino
+        return nil
+    end
+
+    local function hayLineaDeVista(myRoot, root)
+        local desde = myRoot.Position
+        if Workspace:Raycast(desde, root.Position - desde, rayParams) then return false end
+
+        local bajo = Vector3.new(0, 1.5, 0)
+        if Workspace:Raycast(desde - bajo, (root.Position - bajo) - (desde - bajo), rayParams) then
+            return false
+        end
+        return true
+    end
+
+    local function libre(origen, direccion)
+        return Workspace:Raycast(origen, direccion * 3.5, rayParams) == nil
+    end
+
+    -- El Humanoid del objetivo elegido en la lista (jugador o NPC); nil si ya no existe
+    local function humanoideDeElegido()
+        local elegido = AutoCombate.elegido
+        if not elegido then return nil, false end
+
+        if elegido:IsA("Player") then
+            if elegido.Parent ~= Players then
+                AutoCombate.elegido = nil
+                return nil, false
+            end
+            local ch = elegido.Character
+            return ch and ch:FindFirstChildOfClass("Humanoid"), true
+        end
+
+        if elegido:IsA("Humanoid") then
+            if elegido.Parent == nil then
+                AutoCombate.elegido = nil
+                return nil, false
+            end
+            return elegido, true
+        end
+
+        AutoCombate.elegido = nil
+        return nil, false
+    end
+
+    -- Decisiones de la IA (10 veces por segundo): objetivo, R, venganza, esquiva y combos
+    local function decidir(myRoot, myHumanoid)
+        local root
+        local humanoideFijo, fijo = humanoideDeElegido()
+
+        if fijo then
+            -- Objetivo elegido en la lista: se persigue sin importar el rango
+            if humanoideFijo and humanoideFijo.Health > 0 and humanoideFijo.Parent then
+                objetivo = humanoideFijo
+                root = raizDe(humanoideFijo)
+            else
+                objetivo = nil -- murio o esta reapareciendo: espera, no cambia de objetivo
+            end
+        else
+            root = valido(objetivo, myRoot, 1.2)
+
+            if not root then
+                objetivo = elegir(myRoot)
+                root = objetivo and valido(objetivo, myRoot, 1)
+            end
+
+            -- Cada 10 segundos revisa si otro NPC lo esta atacando y cambia de objetivo
+            tiempoRevision += 0.1
+            if tiempoRevision >= REVISION_ATACANTE then
+                tiempoRevision = 0
+                local atacante = buscarAtacante(myRoot)
+                if atacante and atacante ~= objetivo then
+                    objetivo = atacante
+                    root = valido(objetivo, myRoot, 1) or root
+                end
             end
         end
 
@@ -2542,6 +2765,7 @@ local function bloqueAislado()
             objetivo = nil
             posAnterior = nil
             tiempoAtasco = 0
+            rutaWaypoints = nil
             correr(myHumanoid, false)
             if not lockActivo then myHumanoid.AutoRotate = true end
             return
@@ -2553,27 +2777,46 @@ local function bloqueAislado()
         -- Siempre corriendo mientras haya objetivo
         if AutoCombate.seguir then correr(myHumanoid, true) end
 
-        -- Dash de acercamiento cuando esta lejos
-        if AutoCombate.seguir and AutoCombate.dash
-            and distancia > DISTANCIA_DASH
-            and ahora - ultimoDash >= ESPERA_DASH then
-            ultimoDash = ahora
-            task.spawn(enviarTecla, TECLA_DASH)
+        -- Venganza: se activa con G cuando la barra esta llena
+        if AutoCombate.naoya and distancia < 30 and ahora - ultimaVenganza >= 4 and venganzaLista() then
+            ultimaVenganza = ahora
+            task.spawn(enviarTecla, TECLA_VENGANZA)
         end
 
-        -- Esquiva: si el objetivo empieza un ataque, a veces se hace a un lado (con dash)
-        if AutoCombate.seguir
-            and ahora - ultimoDashEvasivo >= ESPERA_DASH_EVASIVO
-            and objetivoAtaca(objetivo, root, myRoot)
-            and math.random() < PROB_ESQUIVAR then
-            ultimoDashEvasivo = ahora
-            evadirHasta = ahora + 0.35
-            ladoOrbita = (math.random() < 0.5) and 1 or -1
-            proximoCambioLado = ahora + 1.2
-            if AutoCombate.dash then task.spawn(enviarTecla, TECLA_DASH) end
+        if AutoCombate.seguir then
+            if AutoCombate.naoya then
+                -- Naoya: el dash frontal es lateral, asi que para acercarse usa R (Projection Sorcery)
+                if AutoCombate.usarR and distancia > DISTANCIA_R and distancia < ALCANCE_R
+                    and ahora - ultimoR >= ESPERA_R then
+                    ultimoR = ahora
+                    task.spawn(function()
+                        apuntarCamara(0.6)
+                        task.wait(0.12)
+                        enviarTecla(TECLA_R)
+                    end)
+                end
+            elseif AutoCombate.dash and distancia > DISTANCIA_DASH and ahora - ultimoDash >= ESPERA_DASH then
+                -- Otros personajes: dash hacia adelante para acercarse
+                ultimoDash = ahora
+                task.spawn(enviarTecla, TECLA_DASH)
+            end
         end
 
-        -- Combo (3 M1 + habilidades listas) cuando esta a rango
+        -- Esquiva lateral (no siempre): cuando el objetivo empieza un ataque, o de vez en cuando
+        if AutoCombate.seguir and ahora - ultimoDashEvasivo >= ESPERA_DASH_EVASIVO then
+            if objetivoAtaca(objetivo, root, myRoot) and math.random() < PROB_ESQUIVAR then
+                ultimoDashEvasivo = ahora
+                esquivarLateral(ahora)
+            elseif AutoCombate.naoya and not enCombo and distancia < DISTANCIA_COMBATE and ahora >= proximoDashLateral then
+                proximoDashLateral = ahora + 5 + math.random() * 4
+                if math.random() < 0.4 then
+                    ultimoDashEvasivo = ahora
+                    esquivarLateral(ahora)
+                end
+            end
+        end
+
+        -- Combo cuando esta a rango
         if AutoCombate.atacar and not enCombo and distancia <= DISTANCIA_COMBATE then
             enCombo = true
             local miVersion = version
@@ -2584,8 +2827,8 @@ local function bloqueAislado()
         end
     end
 
-    -- Movimiento fluido, cada cuadro, como un jugador humano: carrera directa con zigzag
-    -- cuando esta lejos; cerca orbita al objetivo, entra y sale, salta y cambia de lado.
+    -- Movimiento fluido, cada cuadro: carrera con camino inteligente, orbita al pelear,
+    -- esquiva lateral, saltos y direccion libre de estructuras
     local function mover(character, myRoot, myHumanoid, root, modeloObjetivo, dt)
         local ahora = os.clock()
 
@@ -2596,39 +2839,74 @@ local function bloqueAislado()
         local adelante = haciaVec.Unit
         local derecha = Vector3.new(-adelante.Z, 0, adelante.X)
 
+        rayParams.FilterDescendantsInstances = { character, modeloObjetivo }
+
         -- Cambia de lado de forma impredecible
         if ahora >= proximoCambioLado then
             ladoOrbita = -ladoOrbita
             proximoCambioLado = ahora + 0.8 + math.random() * 1.6
         end
 
-        local dir
-        if ahora < evadirHasta then
-            -- Esquiva: sale hacia un lado y un poco hacia atras
-            dir = derecha * ladoOrbita - adelante * 0.35
-        elseif distancia > DISTANCIA_COMBATE + 2 then
-            -- Lejos: carrera directa con un pequeno zigzag
-            dir = adelante + derecha * math.sin(ahora * 4) * 0.2
-        elseif ahora < empujeHasta and distancia > DISTANCIA_MIN + 0.5 then
-            -- Mientras golpea, se pega al objetivo
-            dir = adelante + derecha * ladoOrbita * 0.25
+        local evadiendo = ahora < evadirHasta
+        local dir = nil
+
+        -- Camino: si hay una estructura en medio (o se atoro), sigue la mejor ruta
+        local usarRuta = false
+        if not evadiendo then
+            usarRuta = ahora < forzarRutaHasta or (distancia > 7 and not hayLineaDeVista(myRoot, root))
+        end
+
+        if usarRuta then
+            if not rutaCalculando and (rutaWaypoints == nil or ahora - ultimaRuta > 0.9) then
+                pedirRuta(myRoot.Position, root.Position)
+            end
+            dir = seguirRuta(myRoot, myHumanoid) or adelante
         else
-            -- Pelea: orbita al objetivo manteniendo la distancia ideal
-            local ajuste = math.clamp((distancia - DISTANCIA_IDEAL) / DISTANCIA_IDEAL, -0.7, 0.7)
-            dir = derecha * ladoOrbita * 0.9 + adelante * ajuste
-            if distancia < DISTANCIA_MIN then dir = dir - adelante * 0.8 end
+            rutaWaypoints = nil
+        end
+
+        if not dir then
+            if evadiendo then
+                dir = derecha * ladoOrbita -- esquiva de lado, nunca hacia atras
+            elseif distancia > DISTANCIA_COMBATE + 2 then
+                -- Lejos: carrera directa con un pequeno zigzag
+                dir = adelante + derecha * math.sin(ahora * 4) * 0.2
+            elseif ahora < empujeHasta and distancia > DISTANCIA_MIN + 0.5 then
+                -- Mientras golpea, se pega al objetivo
+                dir = adelante + derecha * ladoOrbita * 0.25
+            else
+                -- Pelea: orbita al objetivo manteniendo la distancia ideal
+                local ajuste = math.clamp((distancia - DISTANCIA_IDEAL) / DISTANCIA_IDEAL, -0.7, 0.7)
+                dir = derecha * ladoOrbita * 0.9 + adelante * ajuste
+                if distancia < DISTANCIA_MIN then dir = dir - adelante * 0.8 end
+            end
         end
 
         if dir.Magnitude < 0.05 then dir = adelante end
         dir = dir.Unit
 
-        -- Si hay un obstaculo adelante, salta y a veces cambia de lado
-        rayParams.FilterDescendantsInstances = { character, modeloObjetivo }
-        local choque = Workspace:Raycast(myRoot.Position - Vector3.new(0, 1.5, 0), dir * 3.5, rayParams)
-        if choque and ahora >= proximoSalto then
-            myHumanoid.Jump = true
-            proximoSalto = ahora + 0.7
-            if math.random() < 0.5 then ladoOrbita = -ladoOrbita end
+        -- Evita estructuras: si algo bloquea el paso, busca una direccion libre y salta
+        local rodilla = myRoot.Position - Vector3.new(0, 1.5, 0)
+        if not libre(rodilla, dir) then
+            local elegida = nil
+            for _, grados in ipairs({ 40, -40, 80, -80, 120, -120 }) do
+                local candidata = CFrame.Angles(0, math.rad(grados), 0):VectorToWorldSpace(dir)
+                if libre(rodilla, candidata) then
+                    elegida = candidata
+                    break
+                end
+            end
+
+            if elegida then
+                dir = elegida
+            else
+                ladoOrbita = -ladoOrbita
+            end
+
+            if ahora >= proximoSalto then
+                myHumanoid.Jump = true
+                proximoSalto = ahora + 0.7
+            end
         end
 
         -- Saltos ocasionales mientras pelea
@@ -2637,13 +2915,16 @@ local function bloqueAislado()
             proximoSalto = ahora + 1.5 + math.random() * 3
         end
 
-        -- Si casi no avanza durante un rato estando lejos, salta y cambia de lado
+        -- Si casi no avanza estando lejos: salta, cambia de lado y fuerza el camino inteligente
         tiempoAtasco += dt
         if tiempoAtasco >= 0.8 then
             tiempoAtasco = 0
-            if posAnterior and distancia > DISTANCIA_COMBATE and (myRoot.Position - posAnterior).Magnitude < 0.8 then
+            if posAnterior and distancia > DISTANCIA_COMBATE
+                and (myRoot.Position - posAnterior).Magnitude < 0.8 then
                 myHumanoid.Jump = true
                 ladoOrbita = -ladoOrbita
+                rutaWaypoints = nil
+                forzarRutaHasta = ahora + 3
             end
             posAnterior = myRoot.Position
         end
@@ -2664,6 +2945,7 @@ local function bloqueAislado()
             objetivo = nil
             velocidadOriginal = nil
             saludPrevia = nil
+            rutaWaypoints = nil
             correr(nil, false)
             return
         end
@@ -2708,15 +2990,7 @@ local function bloqueAislado()
 
         if value then
             tiempoRevision = 0
-            if not conexionNPC then
-                conexionNPC = connect(Workspace.DescendantAdded, registrar)
-            end
-            task.spawn(escanear, version)
         else
-            if conexionNPC then
-                conexionNPC:Disconnect()
-                conexionNPC = nil
-            end
             enCombo = false
             soltar()
 
@@ -2730,13 +3004,62 @@ local function bloqueAislado()
 
     AutoCombate.limpiar = function()
         activo = false
-        if conexionNPC then
-            conexionNPC:Disconnect()
-            conexionNPC = nil
-        end
         pcall(function() RunService:UnbindFromRenderStep("MaguieHud_AutoCombate") end)
+        pcall(function() RunService:UnbindFromRenderStep("MaguieHud_AutoCombateApuntar") end)
         pcall(soltar)
     end
+
+    -- Lista para elegir objetivo: jugadores primero y luego los NPC mas cercanos
+    AutoCombate.entradas = function()
+        local lista = {}
+        local character = Player.Character
+        local myRoot = character and character:FindFirstChild("HumanoidRootPart")
+
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= Player then
+                local ch = plr.Character
+                local r = ch and ch:FindFirstChild("HumanoidRootPart")
+                local d = (r and myRoot) and (r.Position - myRoot.Position).Magnitude or math.huge
+                table.insert(lista, { id = plr, texto = "JUGADOR · " .. plr.DisplayName, distancia = d, grupo = 1 })
+            end
+        end
+
+        local cercanos = {}
+        for humanoid in pairs(npcs) do
+            if humanoid.Parent and humanoid.Health > 0 and esNPC(humanoid) then
+                local r = raizDe(humanoid)
+                if r and myRoot then
+                    table.insert(cercanos, {
+                        id = humanoid,
+                        nombre = humanoid.Parent.Name,
+                        distancia = (r.Position - myRoot.Position).Magnitude,
+                    })
+                end
+            end
+        end
+        table.sort(cercanos, function(x, y) return x.distancia < y.distancia end)
+
+        for i = 1, math.min(#cercanos, 20) do
+            local e = cercanos[i]
+            table.insert(lista, {
+                id = e.id,
+                texto = "NPC · " .. e.nombre .. " · " .. math.floor(e.distancia) .. "m",
+                distancia = e.distancia,
+                grupo = 2,
+            })
+        end
+
+        table.sort(lista, function(x, y)
+            if x.grupo ~= y.grupo then return x.grupo < y.grupo end
+            return x.distancia < y.distancia
+        end)
+
+        return lista
+    end
+
+    -- Registro de NPC siempre al dia (lo usan la lista y el AutoCombate)
+    connect(Workspace.DescendantAdded, registrar)
+    task.spawn(escanearTodo)
 end
 bloqueAislado()
 end
@@ -2844,6 +3167,105 @@ local function slider(parent, titulo, minimo, maximo, inicial, callback)
     end)
 
     pintar(valor)
+    return card
+end
+
+-- Lista desplazable para elegir una opcion (por ejemplo, a quien atacar)
+local function listaSeleccion(parent, titulo, obtenerEntradas, obtenerElegido, alElegir)
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, -5, 0, 190)
+    card.BackgroundColor3 = ROW
+    ordenar(parent, card)
+    card.Parent = parent
+    corner(card, 8)
+
+    local t = label(card, titulo, UDim2.new(1, -24, 0, 24), UDim2.fromOffset(12, 6), WHITE)
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = 11
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Position = UDim2.fromOffset(8, 32)
+    scroll.Size = UDim2.new(1, -16, 1, -40)
+    scroll.BackgroundColor3 = BAR
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 3
+    scroll.ScrollBarImageColor3 = ACCENT
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.Parent = card
+    corner(scroll, 6)
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 4)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = scroll
+
+    local relleno = Instance.new("UIPadding")
+    relleno.PaddingTop = UDim.new(0, 4)
+    relleno.PaddingLeft = UDim.new(0, 4)
+    relleno.PaddingBottom = UDim.new(0, 4)
+    relleno.Parent = scroll
+
+    local botones = {} -- [id] = TextButton
+    local refrescar
+
+    refrescar = function()
+        local entradas = obtenerEntradas()
+        local elegido = obtenerElegido()
+        local vistos = {}
+
+        for i, e in ipairs(entradas) do
+            vistos[e.id] = true
+
+            local boton = botones[e.id]
+            if not boton then
+                boton = Instance.new("TextButton")
+                boton.Size = UDim2.new(1, -12, 0, 28)
+                boton.BackgroundColor3 = BTN
+                boton.AutoButtonColor = false
+                boton.Font = Enum.Font.Gotham
+                boton.TextSize = 12
+                boton.TextXAlignment = Enum.TextXAlignment.Left
+                boton.TextTruncate = Enum.TextTruncate.AtEnd
+                boton.Parent = scroll
+                corner(boton, 6)
+                botones[e.id] = boton
+
+                boton.Activated:Connect(function()
+                    if e.id == "auto" then
+                        alElegir(nil)
+                    else
+                        alElegir(e.id)
+                    end
+                    refrescar()
+                end)
+            end
+
+            local seleccionado = (elegido == nil and e.id == "auto") or (elegido ~= nil and elegido == e.id)
+            boton.Text = "  " .. e.texto
+            boton.LayoutOrder = i
+            boton.BackgroundColor3 = seleccionado and SELECTED or BTN
+            boton.TextColor3 = seleccionado and ACCENT or WHITE
+        end
+
+        -- Quita lo que ya no existe (jugadores que se fueron, NPC muertos)
+        for id, boton in pairs(botones) do
+            if not vistos[id] then
+                boton:Destroy()
+                botones[id] = nil
+            end
+        end
+    end
+
+    refrescar()
+
+    task.spawn(function()
+        while card.Parent and not destroyed do
+            task.wait(1.5)
+            if parent.Visible then refrescar() end
+        end
+    end)
+
     return card
 end
 
@@ -3013,6 +3435,14 @@ construir(S_AUTOCOMBATE, function(p)
         AutoCombate.atacar = value
     end)
 
+    toggle(p, "Modo Naoya", true, function(value)
+        AutoCombate.naoya = value
+    end)
+
+    toggle(p, "R para acercarse", true, function(value)
+        AutoCombate.usarR = value
+    end)
+
     toggle(p, "Usar dash", true, function(value)
         AutoCombate.dash = value
     end)
@@ -3024,6 +3454,18 @@ construir(S_AUTOCOMBATE, function(p)
     slider(p, "Rango", 10, 150, AutoCombate.rango, function(valor)
         AutoCombate.rango = valor
     end)
+
+    -- Objetivo: automatico (NPC mas cercano) o uno elegido de la lista
+    section(p, "OBJETIVO")
+
+    listaSeleccion(p, "Jugadores y NPC",
+        function()
+            local entradas = AutoCombate.entradas()
+            table.insert(entradas, 1, { id = "auto", texto = "AUTOMÁTICO" })
+            return entradas
+        end,
+        function() return AutoCombate.elegido end,
+        function(id) AutoCombate.elegido = id end)
 end)
 
 --============================================================
