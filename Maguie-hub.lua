@@ -9,7 +9,7 @@
      2. OBSERVAR     -> modo espectador + panel flotante
      3. BOTONES      -> Auto Lock (objetivo automatico dentro de un rango, camara y cuerpo hacia el) + Ulti boton (presiona la G)
      4. RENDIMIENTO  -> opciones para ganar FPS (todas reversibles)
-     5. AUTOCOMBATE  -> IA de combate para Naoya (camino inteligente, orbita, esquiva lateral, combos, lista para elegir objetivo)
+     5. AUTOCOMBATE  -> IA de combate para Naoya (camino inteligente, 5 combos con variaciones, bloqueo, esquiva lateral, lista de objetivos)
      6 a 9           -> vacias, listas para nuevas mecanicas
     10. INFO         -> nombre y creditos
 ]]
@@ -2052,6 +2052,7 @@ local AutoCombate = {
     porTecla = false, -- true: las habilidades se usan simulando las teclas 1-4
     dash = true,      -- usar el dash (en modo Naoya: solo esquivas laterales)
     naoya = true,     -- combos y reglas pensadas para Naoya (Head of the Hei)
+    bloquear = true,  -- bloquear cuando el objetivo empieza un ataque
     usarR = true,     -- Naoya: R (Projection Sorcery) para cruzar la distancia
     elegido = nil,    -- objetivo elegido en la lista (Player o Humanoid); nil = automatico
 }
@@ -2062,7 +2063,11 @@ local function bloqueAislado()
     local DISTANCIA_MIN = 2.5      -- mas cerca que esto retrocede un poco
     local DISTANCIA_COMBATE = 8    -- desde aqui ya lanza combos
     local ESPERA_DASH_EVASIVO = 4  -- segundos minimos entre esquivas con dash
-    local PROB_ESQUIVAR = 0.3      -- probabilidad de esquivar cuando el objetivo ataca (no siempre)
+    local PROB_ESQUIVAR = 0.25     -- probabilidad de esquivar con dash lateral cuando el objetivo ataca
+    local PROB_BLOQUEAR = 0.35     -- probabilidad de bloquear cuando el objetivo ataca
+    local ESPERA_REACCION = 0.8    -- segundos minimos entre una reaccion y otra
+    local TECLA_BLOQUEO = Enum.KeyCode.F  -- bloqueo del juego (se mantiene presionada un momento)
+    local DURACION_BLOQUEO = 0.6   -- segundos que se mantiene el bloqueo
     -- Naoya (Head of the Hei): distancia maxima a la que conviene usar cada habilidad.
     -- Si una habilidad falla, la proyeccion se acumula en TI y quedas congelado un rato,
     -- asi que solo se usan cuando el objetivo esta al alcance.
@@ -2079,7 +2084,7 @@ local function bloqueAislado()
     local RADIO_ATACANTE = 18      -- a que distancia busca NPC que lo ataquen
     local TECLA_CORRER = Enum.KeyCode.LeftShift -- sprint del juego (se mantiene presionada)
     local TECLA_DASH = Enum.KeyCode.Q           -- dash del juego
-    local DISTANCIA_DASH = 14      -- si el objetivo esta mas lejos que esto, usa el dash
+    local DISTANCIA_DASH = 22      -- fuera del modo Naoya: solo usa el dash si el objetivo esta MUY lejos
     local ESPERA_DASH = 2.5        -- segundos minimos entre dashes
     -- Cadenas: despues de la 4 sigue la 3, y despues de la 3 sigue la 2 (solo si estan listas)
     local SIGUIENTE_HABILIDAD = { [3] = 2, [4] = 3 }
@@ -2129,7 +2134,10 @@ local function bloqueAislado()
     local ultimaVenganza = 0
     local etiquetaVenganza = nil
     local ultimaBusquedaVenganza = 0
-    local proximoDashLateral = 0
+    local comboId = 0              -- identifica el combo en curso (para poder cancelarlo)
+    local ultimoCombo = 0          -- ultimo combo elegido (para no repetirlo seguido)
+    local bloqueandoHasta = 0
+    local reaccionLibre = 0
     local rutaWaypoints = nil      -- camino calculado hacia el objetivo
     local rutaIndice = 1
     local rutaCalculando = false
@@ -2471,43 +2479,64 @@ local function bloqueAislado()
         return (root.Position - myRoot.Position).Magnitude
     end
 
-    -- Combo. Modo Naoya: abre con Projection Breaker (el mejor abridor), 4 M1 para completar
-    -- el Frame Freeze y sigue con las habilidades listas. Si no: 3 M1 + habilidad al azar.
-    -- Cadenas: 4 -> 3 -> 2 (cada paso solo si esa habilidad esta lista y al alcance).
+    -- Combos de Naoya (Head of the Hei). Cada paso: {"M1", cantidad} o {"S", habilidad};
+    -- habilidad 0 = una al azar entre las listas (con cadenas 4 -> 3 -> 2).
+    -- Los pasos de habilidad que no estan listos (o estan fuera de alcance) se saltan.
+    local COMBOS_NAOYA = {
+        -- Apertura: Projection Breaker, 4 M1 para completar el Frame Freeze y remate
+        { { "S", 1 }, { "M1", 4 }, { "S", 3 }, { "S", 2 } },
+        -- Sangrado: Bleedout y luego Cursory Impact
+        { { "M1", 3 }, { "S", 2 }, { "M1", 2 }, { "S", 4 } },
+        -- Carga: Decisive Strike, M1 y remate
+        { { "S", 3 }, { "M1", 3 }, { "S", 4 } },
+        -- Cadena: 4 -> 3 -> 2
+        { { "M1", 2 }, { "S", 4 }, { "S", 3 }, { "S", 2 } },
+        -- Basico: 3 M1 y una habilidad al azar
+        { { "M1", 3 }, { "S", 0 } },
+    }
+    local COMBO_BASICO = { { "M1", 3 }, { "S", 0 } }
+
+    -- Elige un combo al azar, favoreciendo los que tienen mas habilidades listas
+    local function elegirCombo(distancia)
+        if not AutoCombate.naoya then return COMBO_BASICO end
+
+        local pesos, total = {}, 0
+        for i, combo in ipairs(COMBOS_NAOYA) do
+            local peso = 1
+            for _, paso in ipairs(combo) do
+                if paso[1] == "S" and paso[2] ~= 0 and habilidadLista(paso[2], distancia) then
+                    peso += 1.5
+                end
+            end
+            local primero = combo[1]
+            if primero[1] == "S" and primero[2] ~= 0 and habilidadLista(primero[2], distancia) then
+                peso += 2 -- abrir con una habilidad lista es lo mejor
+            end
+            if i == ultimoCombo then peso = peso * 0.2 end -- evita repetir el mismo combo
+            pesos[i] = peso
+            total += peso
+        end
+
+        local tirada = math.random() * total
+        for i, peso in ipairs(pesos) do
+            tirada -= peso
+            if tirada <= 0 then
+                ultimoCombo = i
+                return COMBOS_NAOYA[i]
+            end
+        end
+
+        ultimoCombo = 1
+        return COMBOS_NAOYA[1]
+    end
+
     local function ejecutarCombo(miVersion)
         local function vigente()
             return not destroyed and activo and version == miVersion
         end
 
-        -- Abridor: Projection Breaker (habilidad 1)
-        local abrio = false
-        if AutoCombate.naoya and habilidadLista(1, distanciaAlObjetivo()) then
-            local exito, animacion = usarHabilidad(1)
-            if exito then
-                abrio = true
-                esperarFin(animacion)
-            end
-        end
-        if not vigente() then return end
-
-        for _ = 1, abrio and 4 or 3 do
-            if not vigente() then return end
-            empujeHasta = os.clock() + INTERVALO_M1 + 0.15 -- avanza hacia el objetivo mientras golpea
-            golpear()
-            task.wait(INTERVALO_M1)
-        end
-
-        local distancia = distanciaAlObjetivo()
-        local disponibles = {}
-        for n = 1, 4 do
-            if not (abrio and n == 1) and habilidadLista(n, distancia) then
-                table.insert(disponibles, n)
-            end
-        end
-
-        if #disponibles > 0 and vigente() then
-            local n = disponibles[math.random(1, #disponibles)]
-
+        -- Usa una habilidad y, si es la 4 o la 3, sigue la cadena 4 -> 3 -> 2 (si estan listas)
+        local function usarConCadena(n)
             while n and vigente() do
                 local exito, animacion = usarHabilidad(n)
                 if not exito then break end
@@ -2523,7 +2552,39 @@ local function bloqueAislado()
             end
         end
 
-        if vigente() then task.wait(PAUSA_COMBO) end
+        local combo = elegirCombo(distanciaAlObjetivo())
+
+        for _, paso in ipairs(combo) do
+            if not vigente() then return end
+
+            if paso[1] == "M1" then
+                for _ = 1, paso[2] do
+                    if not vigente() then return end
+                    empujeHasta = os.clock() + INTERVALO_M1 + 0.15 -- avanza hacia el objetivo mientras golpea
+                    golpear()
+                    -- Pequena variacion de ritmo para que no se vea de robot
+                    task.wait(INTERVALO_M1 + math.random() * 0.06 - 0.02)
+                end
+            else
+                local n = paso[2]
+                local distancia = distanciaAlObjetivo()
+
+                if n == 0 then
+                    local disponibles = {}
+                    for i = 1, 4 do
+                        if habilidadLista(i, distancia) then table.insert(disponibles, i) end
+                    end
+                    if #disponibles > 0 then
+                        usarConCadena(disponibles[math.random(1, #disponibles)])
+                    end
+                elseif habilidadLista(n, distancia) then
+                    local exito, animacion = usarHabilidad(n)
+                    if exito then esperarFin(animacion) end
+                end
+            end
+        end
+
+        if vigente() then task.wait(PAUSA_COMBO + math.random() * 0.3) end
     end
 
     local function soltar()
@@ -2701,6 +2762,40 @@ local function bloqueAislado()
         return Workspace:Raycast(origen, direccion * 3.5, rayParams) == nil
     end
 
+    -- Cancela el combo en curso (sus pasos dejan de ser vigentes)
+    local function cancelarCombo()
+        version += 1
+        comboId += 1
+        enCombo = false
+    end
+
+    -- Bloquea manteniendo la tecla de bloqueo un momento
+    local function bloquear()
+        local ahora = os.clock()
+        if ahora < bloqueandoHasta + 0.2 then return end
+        if not VirtualInputManager then
+            aviso("VirtualInputManager no esta disponible")
+            return
+        end
+
+        bloqueandoHasta = ahora + DURACION_BLOQUEO
+
+        task.spawn(function()
+            local ok = pcall(function()
+                VirtualInputManager:SendKeyEvent(true, TECLA_BLOQUEO, false, game)
+            end)
+            if not ok then return end
+            programarRestauracion()
+
+            task.wait(DURACION_BLOQUEO)
+
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(false, TECLA_BLOQUEO, false, game)
+            end)
+            programarRestauracion()
+        end)
+    end
+
     -- El Humanoid del objetivo elegido en la lista (jugador o NPC); nil si ya no existe
     local function humanoideDeElegido()
         local elegido = AutoCombate.elegido
@@ -2802,27 +2897,42 @@ local function bloqueAislado()
             end
         end
 
-        -- Esquiva lateral (no siempre): cuando el objetivo empieza un ataque, o de vez en cuando
-        if AutoCombate.seguir and ahora - ultimoDashEvasivo >= ESPERA_DASH_EVASIVO then
-            if objetivoAtaca(objetivo, root, myRoot) and math.random() < PROB_ESQUIVAR then
-                ultimoDashEvasivo = ahora
-                esquivarLateral(ahora)
-            elseif AutoCombate.naoya and not enCombo and distancia < DISTANCIA_COMBATE and ahora >= proximoDashLateral then
-                proximoDashLateral = ahora + 5 + math.random() * 4
-                if math.random() < 0.4 then
+        -- Reaccion cuando el objetivo EMPIEZA un ataque hacia mi: bloquear, esquivar con un dash
+        -- lateral o ignorarlo y seguir atacando. Con poca vida se defiende mas.
+        if AutoCombate.seguir and ahora >= reaccionLibre and distancia <= 12
+            and objetivoAtaca(objetivo, root, myRoot) then
+            reaccionLibre = ahora + ESPERA_REACCION
+
+            local saludBaja = myHumanoid.Health < myHumanoid.MaxHealth * 0.35
+            local pBloquear = saludBaja and 0.55 or PROB_BLOQUEAR
+            local pEsquivar = saludBaja and 0.35 or PROB_ESQUIVAR
+            local tirada = math.random()
+
+            if tirada < pBloquear then
+                -- No interrumpe un combo a medias, salvo que tenga poca vida
+                if AutoCombate.bloquear and (not enCombo or saludBaja) then
+                    cancelarCombo()
+                    bloquear()
+                end
+            elseif tirada < pBloquear + pEsquivar then
+                if AutoCombate.dash and not enCombo and ahora - ultimoDashEvasivo >= ESPERA_DASH_EVASIVO then
                     ultimoDashEvasivo = ahora
                     esquivarLateral(ahora)
                 end
             end
         end
 
-        -- Combo cuando esta a rango
-        if AutoCombate.atacar and not enCombo and distancia <= DISTANCIA_COMBATE then
+        -- Combo cuando esta a rango (y no esta bloqueando)
+        if AutoCombate.atacar and not enCombo
+            and ahora >= bloqueandoHasta + 0.1
+            and distancia <= DISTANCIA_COMBATE then
             enCombo = true
             local miVersion = version
+            comboId += 1
+            local miId = comboId
             task.spawn(function()
                 ejecutarCombo(miVersion)
-                enCombo = false
+                if comboId == miId then enCombo = false end
             end)
         end
     end
@@ -2840,6 +2950,12 @@ local function bloqueAislado()
         local derecha = Vector3.new(-adelante.Z, 0, adelante.X)
 
         rayParams.FilterDescendantsInstances = { character, modeloObjetivo }
+
+        -- Mientras bloquea se queda quieto mirando al objetivo
+        if ahora < bloqueandoHasta then
+            myHumanoid:Move(Vector3.zero, false)
+            return
+        end
 
         -- Cambia de lado de forma impredecible
         if ahora >= proximoCambioLado then
@@ -3433,6 +3549,10 @@ construir(S_AUTOCOMBATE, function(p)
 
     toggle(p, "Combos", false, function(value)
         AutoCombate.atacar = value
+    end)
+
+    toggle(p, "Bloquear", true, function(value)
+        AutoCombate.bloquear = value
     end)
 
     toggle(p, "Modo Naoya", true, function(value)
